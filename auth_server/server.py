@@ -5146,9 +5146,11 @@ async def _validate_request(request: Request):
                 raise HTTPException(
                     status_code=401,
                     # Generic detail: the exception can reveal issuer/audience/IdP
-                    # config internals. The specifics are logged above.
+                    # config internals. The specifics are logged above. The
+                    # gateway's nginx @auth_error emits the single RFC 9728
+                    # challenge; emitting a bare Bearer here duplicates it.
                     detail="Token validation failed",
-                    headers={"WWW-Authenticate": "Bearer", "Connection": "close"},
+                    headers={"Connection": "close"},
                 )
             except Exception as e:
                 # Unexpected non-validation errors (network failure reaching
