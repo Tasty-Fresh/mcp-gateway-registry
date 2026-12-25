@@ -68,6 +68,8 @@ local block_responses = {
         { status = 200, body = '{"blocked_tools":[]}' },
     ["/_internal/sessions/tool-block?server_path=%2Fdown"] =
         { status = 200, body = '{"blocked_tools":[]}' },
+    ["/_internal/sessions/tool-block?server_path=%2Fdown_fb"] =
+        { status = 200, body = '{"blocked_tools":[]}' },
     ["/_internal/sessions/tool-block?server_path=%2Fone"] =
         { status = 200, body = '{"blocked_tools":[]}' },
     ["/_internal/sessions/tool-block?server_path=%2Ftwo"] =
@@ -326,7 +328,7 @@ do
     -- The caller's effective grant allows echo only. The fallback must authorize
     -- each mapped tool's tools/call and omit add/stream.
     capture_handler = function(loc)
-        if loc ~= "/_vs_auth_backend_down_fb" then return nil end
+        if loc ~= "/_vs_auth_down_fb" then return nil end
         local body = _G.ngx.req._headers["X-Body"]
         local ok, req = pcall(cjson.decode, body or "")
         if ok and req.method == "tools/call" then
