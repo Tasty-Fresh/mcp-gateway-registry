@@ -2967,6 +2967,11 @@ class NginxConfigService:
         # caller's credentials stay: the hop reads and strips them itself.
 {_vs_backend_header_clears()}
         proxy_set_header Host $host;
+        # OBO needs the raw ingress JWT at /mcp-proxy. It is forwarded only to
+        # the trusted auth hop, which validates principal binding and strips it
+        # before the backend. Non-OBO modes never relay it.
+        proxy_set_header X-Authorization $http_authorization;
+        proxy_set_header Authorization $http_authorization;
         proxy_set_header X-Internal-Token $http_x_internal_token;
         proxy_set_header X-Registered-Server-Path "{safe_backend_path}";
         proxy_set_header X-Registered-Route-Mode "virtual";
