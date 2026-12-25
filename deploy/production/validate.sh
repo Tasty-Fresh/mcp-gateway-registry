@@ -69,8 +69,6 @@ if [ "${#COMPOSE[@]}" -gt 0 ]; then
         MCP_DATA_ROOT="$DATA" \
         MCP_KEYFILE_DIR="$SECRETS" \
         MCP_SCOPE_DIR="${SCRIPT_DIR}/../../scripts" \
-        MCP_SSRF_ALLOWED_CIDRS=192.168.100.0/24 \
-        MCP_SSRF_ALLOWED_HOSTS= \
         MCP_PER_SERVER_PRM_ALL_PROVIDERS=false \
         MCP_REGISTRY_IMAGE="${IMAGES[MCP_REGISTRY_IMAGE]}" \
         MCP_AUTH_IMAGE="${IMAGES[MCP_AUTH_IMAGE]}" \
@@ -114,6 +112,13 @@ else
     fail "py_compile mongodb/init-app-user.py"
 fi
 find "$SCRIPT_DIR" -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+
+# 4a. SSRF config must come from env files, never compose `environment:` -----
+if grep -qE '^\s+SSRF_ALLOWED_(HOSTS|CIDRS):' "$COMPOSE_FILE"; then
+    fail "SSRF_ALLOWED_* must not be set in compose environment (it overrides env_file)"
+else
+    say "OK   SSRF allowlist is env-file only (env_file wins)"
+fi
 
 # 4b. 1.41 init contract guard --------------------------------------------
 if grep -q '/app/.venv/bin/python /app/scripts/init-mongodb-ce.py' "$COMPOSE_FILE"; then

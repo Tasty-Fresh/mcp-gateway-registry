@@ -275,10 +275,10 @@ services:
       EGRESS_CREDENTIAL_ENCRYPTION_REQUIRE_ENCRYPTED: "true"
       AUTH_PROVIDER: entra
       ENTRA_ENABLED: "true"
-      # Internal/private MCP backends live on the Yadro LAN. Without this the
-      # SSRF guard blocks them (upstream 1.41 default is empty = deny private).
-      SSRF_ALLOWED_HOSTS: ${MCP_SSRF_ALLOWED_HOSTS:-}
-      SSRF_ALLOWED_CIDRS: ${MCP_SSRF_ALLOWED_CIDRS:-192.168.100.0/24}
+      # SSRF_ALLOWED_HOSTS / SSRF_ALLOWED_CIDRS live in registry.env, not here.
+      # A compose `environment:` entry overrides env_file, so setting them here
+      # would blank the rendered values and the health/proxy guard would refuse
+      # every private backend. 1.41 defaults to deny-private.
       # Entra (v2 scope format) already serves a per-server PRM for every
       # server, so this stays at the upstream default. It is the escape hatch
       # for non-Entra providers, not part of the Entra direct path.
@@ -366,10 +366,9 @@ services:
       OPENBAO_KV_MOUNT: secret
       OPENBAO_AUTH_METHOD: approle
       OPENBAO_AUTH_MOUNT: approle
-      # The MCP proxy hop enforces the same SSRF guard as the registry; without
-      # the LAN CIDR, private backends are refused on the proxied call path.
-      SSRF_ALLOWED_HOSTS: ${MCP_SSRF_ALLOWED_HOSTS:-}
-      SSRF_ALLOWED_CIDRS: ${MCP_SSRF_ALLOWED_CIDRS:-192.168.100.0/24}
+      # SSRF_ALLOWED_HOSTS / SSRF_ALLOWED_CIDRS live in auth-server.env, not
+      # here: a compose `environment:` entry overrides env_file and would blank
+      # them, so the proxy hop would refuse every private backend.
       PER_SERVER_PRM_ALL_PROVIDERS: ${MCP_PER_SERVER_PRM_ALL_PROVIDERS:-false}
     networks:
       - gw
