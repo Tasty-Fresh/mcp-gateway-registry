@@ -719,6 +719,13 @@ def _admin_group_markers() -> set[str]:
     return markers
 
 
+def _validate_challenge_headers(request) -> dict[str, str]:
+    """Single RFC 9728 challenge from nginx; direct callers get Bearer."""
+    if request.headers.get("X-Validate-Source-Secret"):
+        return {"Connection": "close"}
+    return {"WWW-Authenticate": "Bearer", "Connection": "close"}
+
+
 def _apply_admin_stamp(validation_result: dict, user_scopes: list[str]) -> bool:
     """Audit/claim-only stamp after RBAC resolution; does not grant access."""
     markers = set(user_scopes or []) | set(validation_result.get("groups") or [])
@@ -5069,7 +5076,7 @@ async def _validate_request(request: Request):
                 raise HTTPException(
                     status_code=401,
                     detail="Missing or invalid Authorization header. Expected: Bearer <token> or valid session cookie",
-                    headers={"WWW-Authenticate": "Bearer", "Connection": "close"},
+                    headers=_validate_challenge_headers(request),
                 )
 
             # Extract token
@@ -5150,7 +5157,7 @@ async def _validate_request(request: Request):
                     # gateway's nginx @auth_error emits the single RFC 9728
                     # challenge; emitting a bare Bearer here duplicates it.
                     detail="Token validation failed",
-                    headers={"Connection": "close"},
+                    headers=_validate_challenge_headers(request),
                 )
             except Exception as e:
                 # Unexpected non-validation errors (network failure reaching
