@@ -1293,6 +1293,8 @@ app.include_router(skill_router, prefix="/api", tags=["skills"])
 app.include_router(config_router, prefix="/api/config", tags=["config"])
 app.include_router(virtual_server_router, prefix="/api", tags=["virtual-servers"])
 app.include_router(tool_access_router, prefix="/api", tags=["tool-access"])
+app.include_router(admin_rbac_router, prefix="/api", tags=["Admin RBAC"])
+app.include_router(effective_permissions_router, prefix="/api", tags=["Effective Permissions"])
 if apply_openapi_mcp_mode_gate(settings):
     app.include_router(openapi_server_router, prefix="/api", tags=["openapi-servers"])
     logger.info("OpenAPI MCP servers enabled; registered /api/openapi-servers routes")
