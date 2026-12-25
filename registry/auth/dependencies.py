@@ -24,6 +24,7 @@ from .session_cookie import (
     SessionCookie,
     request_session_cookie,
 )
+from .session_renewal import maybe_renew_admin_session
 from .session_store import resolve_session as _store_resolve_session
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,11 @@ async def resolve_session_from_cookie(
         logger.debug("Legacy session cookie format detected; forcing re-login")
         return None
 
-    return await _store_resolve_session(payload)
+    data = await _store_resolve_session(payload)
+    # Plane 2 only: cookie-backed human sessions may renew the stored Entra
+    # refresh token (throttled; absolute cap unchanged). MCP bearer requests do
+    # not reach this path.
+    return await maybe_renew_admin_session(payload, data)
 
 
 async def get_current_user(
