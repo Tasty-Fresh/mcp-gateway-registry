@@ -372,7 +372,12 @@ class TestConfigureWritesOnlyEgressFields:
     (the health checker's ``tool_list`` and ``mcp_server_version``) back.
     """
 
-    EGRESS_FIELDS = ["egress_auth_mode", "egress_list_tools_before_consent", "egress_oauth"]
+    EGRESS_FIELDS = [
+    "egress_auth_mode",
+    "egress_list_tools_before_consent",
+    "egress_oauth",
+    "egress_basic",
+]
 
     # Fields the health checker, the registry and other routes own.
     STORED = {

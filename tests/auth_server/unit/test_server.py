@@ -2798,16 +2798,16 @@ class TestOAuth2CallbackTokenStorage:
         assert any("yielded no subject" in rec.getMessage() for rec in caplog.records)
 
     def test_id_token_persisted_in_session_store(self):
-        """id_token is always passed to the session store (regression guard
-        for SSO logout via id_token_hint). access_token / refresh_token are
-        never stored.
+        """id_token is passed for logout; the refresh token is now stored
+        encrypted for silent admin-session renewal. The access token is never
+        stored.
         """
         kwargs, _cookie = self._call_oauth2_callback()
         assert kwargs["username"] == "testuser"
         assert kwargs["auth_method"] == "oauth2"
         assert kwargs["id_token"] == "mock-id-token"
         assert "access_token" not in kwargs
-        assert "refresh_token" not in kwargs
+        assert kwargs["refresh_token"] == "mock-refresh-token-value"
 
     def test_session_cookie_stays_well_under_size_ceiling(self):
         """The whole point of the server-side store is a small cookie.
