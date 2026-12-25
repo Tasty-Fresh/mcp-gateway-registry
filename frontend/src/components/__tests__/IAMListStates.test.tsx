@@ -38,6 +38,11 @@ jest.mock('../../hooks/useIAM', () => ({
 jest.mock('../../hooks/useRegistryConfig', () => ({
   useRegistryConfig: () => ({ config: { auth_provider: 'keycloak' } }),
 }));
+// IAMGroups lists skills as a selectable resource; stub the fetch so the
+// suite stays offline instead of leaving a request in flight after teardown.
+jest.mock('../../hooks/useSkills', () => ({
+  useSkills: () => ({ skills: [], loading: false, error: null, refreshData: jest.fn() }),
+}));
 // The list views read the signed-in user for admin-only actions.
 jest.mock('../../contexts/AuthContext', () => ({
   useAuth: () => ({ user: null }),

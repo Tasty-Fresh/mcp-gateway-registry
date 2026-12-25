@@ -22,6 +22,7 @@ import VirtualServerList from '../components/VirtualServerList';
 import PageFallback from '../components/PageFallback';
 import IAMGroups from '../components/IAMGroups';
 import IAMUsers from '../components/IAMUsers';
+import IAMLocalRbac from '../components/IAMLocalRbac';
 import IAMM2M from '../components/IAMM2M';
 import IAMRateLimits from '../components/IAMRateLimits';
 import IAMUserGroups from '../components/IAMUserGroups';
@@ -121,6 +122,7 @@ const SETTINGS_CATEGORIES: SettingsCategory[] = [
     items: [
       { id: 'groups', label: 'Groups', path: '/settings/iam/groups' },
       { id: 'users', label: 'Users', path: '/settings/iam/users' },
+      { id: 'local-rbac', label: 'Local RBAC', path: '/settings/iam/local-rbac' },
       { id: 'm2m', label: 'M2M Accounts', path: '/settings/iam/m2m' },
       { id: 'user-groups', label: 'User Groups', path: '/settings/iam/user-groups' },
     ],
@@ -348,6 +350,12 @@ const SettingsPage: React.FC = () => {
     // IAM > Users
     if (path === '/settings/iam/users') {
       return <IAMUsers onShowToast={showToast} />;
+    }
+
+    // IAM > Local RBAC (local gateway_users, mcp_scopes bindings, effective
+    // permissions). Distinct from the IdP-backed Users tab above.
+    if (path === '/settings/iam/local-rbac') {
+      return <IAMLocalRbac onShowToast={showToast} />;
     }
 
     // IAM > M2M Accounts
