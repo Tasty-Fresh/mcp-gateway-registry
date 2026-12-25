@@ -88,3 +88,19 @@ These results apply to the S03.3 integration branch and the artefacts recorded i
 `S03/evidence/implementation/`. A later change to enforcement, token handling or
 the deployment shape requires a new validation run; a failed test is a defect or
 an owner waiver, never an edited expectation.
+
+
+## S03.4 live rebuild (Lab)
+
+- ChatGPT upgrade continuity, measured renewal (new token after prior expiry, no
+  reauth; refresh-grant log unavailable), restart recovery, virtual catalogue
+  reconstruction.
+- FreshGuard OBO PASS with human token; target audience/scope `access_as_user`;
+  no service identity substitution.
+- Granular RBAC local matrix: 14 scenarios; admin/consumer eligibility, no-binding
+  deny, tool-level ACL, overlapping roles, per-user catalogue, direct/virtual
+  bypass, stale-cache denial, withdrawal, OBO permission enforcement.
+- `TOOL_REFRESH_ENABLED` mapping-served tools bypass per-user filtering; default
+  off and deployment validation rejects it with per-user RBAC.
+- Native clients, workspace central refresh, CA/MFA/revocation and
+  `mcpGatewayUser` live consumer acceptance remain outstanding.
