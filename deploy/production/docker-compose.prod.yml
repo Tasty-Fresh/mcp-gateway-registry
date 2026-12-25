@@ -11,12 +11,24 @@
 #   - every container port is published on loopback only; native Caddy owns 443
 #   - state lives under MCP_DATA_ROOT (default /srv/data)
 #
+# Image provenance (S03.4 rebuild, upstream base 1.41.0):
+#   Upstream publishes  public.ecr.aws/p3v1o3c6/{registry,auth-server,mcpgw}:1.41.0
+#   (build-config.yaml + .github/workflows/build-*.yml + terraform/aws-ecs vars).
+#   Production MUST run the Tasty Fresh build of that 1.41.0 base *with the
+#   overlay applied*, published under the org repositories below. Do not deploy
+#   the bare upstream images: they lack the overlay (`oauth21` surfaces are in
+#   1.41, but virtual egress / admin session renewal are overlay code).
+#
 # Usage:
-#   export MCP_REGISTRY_IMAGE=ghcr.io/<owner>/registry@sha256:<64 hex>
-#   export MCP_AUTH_IMAGE=ghcr.io/<owner>/auth-server@sha256:<64 hex>
-#   export MCP_MCPGW_IMAGE=ghcr.io/<owner>/mcpgw@sha256:<64 hex>
-#   export MCP_MONGO_IMAGE=mongo@sha256:<64 hex>
-#   export MCP_OPENBAO_IMAGE=openbao/openbao@sha256:<64 hex>
+#   export MCP_REGISTRY_IMAGE=ghcr.io/tasty-fresh/mcp-gateway-registry@sha256:<64 hex>
+#   export MCP_AUTH_IMAGE=ghcr.io/tasty-fresh/mcp-gateway-auth-server@sha256:<64 hex>
+#   export MCP_MCPGW_IMAGE=ghcr.io/tasty-fresh/mcp-gateway-mcpgw@sha256:<64 hex>
+#   export MCP_MONGO_IMAGE=docker.io/library/mongo@sha256:<64 hex>
+#   export MCP_OPENBAO_IMAGE=docker.io/openbao/openbao@sha256:<64 hex>
+#
+# Obtain the manifest digest with:
+#   podman/docker manifest inspect <repo>:1.41.0   # or `imagetools inspect`
+#   (repo:tag@sha256:<digest> is also accepted; the digest is authoritative)
 #   docker compose --env-file /etc/mcp-gateway/production.env \
 #     -f deploy/production/docker-compose.prod.yml config
 #
@@ -127,7 +139,10 @@ services:
       DOCUMENTDB_DATABASE: ${MCP_DB_NAME:-mcp_registry}
       DOCUMENTDB_NAMESPACE: ${MCP_DB_NAMESPACE:-default}
       DOCUMENTDB_REPLICA_SET: rs0
+      DOCUMENTDB_USE_TLS: "false"
       AUDIT_LOG_MONGODB_TTL_DAYS: ${AUDIT_LOG_MONGODB_TTL_DAYS:-7}
+      # CONSUMER_GROUP_ID is optional and lives in mongodb-init.env (next to
+      # ENTRA_GROUP_ADMIN_ID) so a compose default cannot blank it out.
     env_file:
       # Root credentials only. The runtime app uses the least-privilege user
       # in registry.env / auth-server.env, never this file.
@@ -136,13 +151,20 @@ services:
       - gw
     volumes:
       - ./mongodb/init-app-user.py:/opt/mcp/init-app-user.py:ro
+      # The 1.41 init script resolves scope JSON from its own directory
+      # (`Path(__file__).parent`). Mount the versioned consumer scope over the
+      # image copy so the seeded scope is the one reviewed with this deploy,
+      # not whatever the image happened to bake in.
+      - ${MCP_SCOPE_DIR:-../../scripts}/gateway-consumer.json:/app/scripts/gateway-consumer.json:ro
     command:
       - /bin/sh
       - -c
       - |
         set -eu
-        python /app/scripts/init-mongodb-ce.py
-        python /opt/mcp/init-app-user.py
+        # The image's Python lives in /app/.venv (uv). The base interpreter
+        # does not have motor/pymongo, so never call bare `python` here.
+        /app/.venv/bin/python /app/scripts/init-mongodb-ce.py
+        /app/.venv/bin/python /opt/mcp/init-app-user.py
     depends_on:
       mongodb:
         condition: service_healthy
@@ -238,16 +260,29 @@ services:
       # Verify the audited client_ip gate before cutover and narrow if needed.
       TRUSTED_REAL_IP_CIDRS: ${MCP_TRUSTED_REAL_IP_CIDRS:-127.0.0.1/32,172.28.0.1/32}
       # Egress vault: AppRole, not a static token, and never the root token.
+      # `OPENBAO_AUTH_MOUNT: approle` resolves to auth/approle in 1.41; the
+      # 1.41 factory does not use OPENBAO_ROLE for approle (only for
+      # kubernetes auth), so do not set it to a role name here.
       SECRET_STORE_BACKEND: openbao
       OPENBAO_ADDR: http://openbao:8200
       OPENBAO_NAMESPACE: ""
       OPENBAO_KV_MOUNT: secret
       OPENBAO_AUTH_METHOD: approle
-      OPENBAO_ROLE: mcp-gateway
+      OPENBAO_AUTH_MOUNT: approle
       EGRESS_AUTH_ENABLED: "true"
+      # Refuse to store an egress credential in plaintext when the AEAD key is
+      # missing; the key is mandatory state (design §6.4).
+      EGRESS_CREDENTIAL_ENCRYPTION_REQUIRE_ENCRYPTED: "true"
       AUTH_PROVIDER: entra
       ENTRA_ENABLED: "true"
-      OAUTH2_ALLOWED_REDIRECT_URIS: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}/oauth2/callback/entra
+      # Internal/private MCP backends live on the Yadro LAN. Without this the
+      # SSRF guard blocks them (upstream 1.41 default is empty = deny private).
+      SSRF_ALLOWED_HOSTS: ${MCP_SSRF_ALLOWED_HOSTS:-}
+      SSRF_ALLOWED_CIDRS: ${MCP_SSRF_ALLOWED_CIDRS:-192.168.100.0/24}
+      # Entra (v2 scope format) already serves a per-server PRM for every
+      # server, so this stays at the upstream default. It is the escape hatch
+      # for non-Entra providers, not part of the Entra direct path.
+      PER_SERVER_PRM_ALL_PROVIDERS: ${MCP_PER_SERVER_PRM_ALL_PROVIDERS:-false}
     networks:
       - gw
     ports:
@@ -307,7 +342,11 @@ services:
       MCP_HTTPS_REQUIRED: "true"
       TRUSTED_PROXY_HOPS: "1"
       TRUSTED_EXTERNAL_HOSTS: ${MCP_PUBLIC_HOST:-mcpgate.tastytrucks.com.au}
-      OAUTH2_ALLOWED_REDIRECT_URIS: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}/oauth2/callback/entra
+      # Post-login return allowlist (NOT MCP client redirect URIs). The value
+      # must be an absolute URL under the public origin; the gateway UI is
+      # served at `/`. Upstream 1.41 reads this only in the auth server.
+      OAUTH2_ALLOWED_REDIRECT_URIS: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}/
+      STORAGE_BACKEND: mongodb-ce
       DOCUMENTDB_HOST: mongodb
       DOCUMENTDB_PORT: "27017"
       DOCUMENTDB_DATABASE: ${MCP_DB_NAME:-mcp_registry}
@@ -316,9 +355,22 @@ services:
       DOCUMENTDB_USE_TLS: "false"
       DOCUMENTDB_READ_PREFERENCE: primaryPreferred
       # The auth-server calls the registry's internal :8091 listener for vend
-      # and service-management routes; it never touches the vault directly.
+      # and service-management routes, but 1.41 also gives it its own
+      # secret-store client, so it needs the same SECRET_STORE/OPENBAO block as
+      # the registry. Without OPENBAO_ADDR the factory raises on first use.
       EGRESS_REGISTRY_INTERNAL_URL: http://registry:8091
       EGRESS_AUTH_ENABLED: "true"
+      SECRET_STORE_BACKEND: openbao
+      OPENBAO_ADDR: http://openbao:8200
+      OPENBAO_NAMESPACE: ""
+      OPENBAO_KV_MOUNT: secret
+      OPENBAO_AUTH_METHOD: approle
+      OPENBAO_AUTH_MOUNT: approle
+      # The MCP proxy hop enforces the same SSRF guard as the registry; without
+      # the LAN CIDR, private backends are refused on the proxied call path.
+      SSRF_ALLOWED_HOSTS: ${MCP_SSRF_ALLOWED_HOSTS:-}
+      SSRF_ALLOWED_CIDRS: ${MCP_SSRF_ALLOWED_CIDRS:-192.168.100.0/24}
+      PER_SERVER_PRM_ALL_PROVIDERS: ${MCP_PER_SERVER_PRM_ALL_PROVIDERS:-false}
     networks:
       - gw
     ports:
@@ -379,7 +431,9 @@ services:
       - ${MCP_DATA_ROOT:-/srv/data}/registry/models:/app/registry/models:ro
       - ${MCP_DATA_ROOT:-/srv/data}/registry/logs:/var/log/containers/ai-registry
     healthcheck:
-      test: ["CMD", "nc", "-z", "127.0.0.1", "8003"]
+      # 1.41 exposes GET /health on the mcpgw app (server.py:426); curl is in
+      # the image, so probe the real route rather than a bare TCP accept.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8003/health"]
       interval: 30s
       timeout: 10s
       retries: 5

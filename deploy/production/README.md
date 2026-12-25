@@ -28,6 +28,40 @@ Kubernetes, no broker and no OpenBao `-dev` mode.
 | `env/*.env.example` | Non-secret examples showing the key names and file contract |
 | `env/production.env.example` | Non-secret deployment values and digest placeholders |
 
+## Reconciliation to upstream 1.41.0 (S03.4)
+
+The ported S03.3 assets were audited against the 1.41.0 tree
+(`build-config.yaml`, `.github/workflows/build-*.yml`,
+`terraform/aws-ecs/variables.tf`, `docker/docker-entrypoint.sh`,
+`registry/core/config.py`, `registry/secrets/factory.py`).
+
+**Image identity.** Upstream 1.41.0 publishes
+`public.ecr.aws/p3v1o3c6/{registry,auth-server,mcpgw}:1.41.0`. Production must
+run the Tasty Fresh build of that base *with the overlay* (virtual egress, admin
+session renewal), from
+`ghcr.io/tasty-fresh/mcp-gateway-{registry,auth-server,mcpgw}`, pinned by
+`@sha256:`. The bare upstream images are not a substitute: they lack overlay
+code. `:1.41.0` is the provenance anchor, not the deploy reference.
+
+| Area | S03.3 port | 1.41 reality | Change |
+|---|---|---|---|
+| Init interpreter | `python …` (base interpreter) | venv at `/app/.venv`; base Python has no `motor`/`pymongo` | `/app/.venv/bin/python` for both scripts |
+| Consumer scope | none | `init-mongodb-ce.py` resolves JSON from `Path(__file__).parent` | mount `scripts/gateway-consumer.json` over `/app/scripts/…` so the reviewed scope is seeded; `CONSUMER_GROUP_ID` optional in `mongodb-init.env` |
+| `OPENBAO_ROLE` | set to a role name | unused for `approle` (only `kubernetes`) | removed; explicit `OPENBAO_AUTH_MOUNT: approle` |
+| auth-server vault | registry-only | 1.41 gives auth-server its own secret-store client; factory raises without `OPENBAO_ADDR` | full `SECRET_STORE_BACKEND`/`OPENBAO_*` block + `EGRESS_CREDENTIAL_ENCRYPTION_KEY` in `auth-server.env` |
+| SSRF guard | unset | default denies private IPs | `SSRF_ALLOWED_CIDRS=192.168.100.0/24` on registry **and** auth-server (the proxy hop enforces it) |
+| `OAUTH2_ALLOWED_REDIRECT_URIS` | set on registry to the callback URI | auth-server-only post-login return allowlist; the callback is not a valid entry | moved to auth-server, value `${MCP_PUBLIC_URL}/` |
+| mcpgw healthcheck | `nc -z` TCP accept | app exposes `GET /health`; `curl` present | HTTP healthcheck |
+| OAuth 2.1 direct path | described as a code patch | **already present in 1.41**: v2.0 token endpoint advertised, `ENTRA_SCOPE_FORMAT` defaults to `v2`, Entra serves per-server PRM for every server (issue #990), OIDC scopes emitted bare | no deploy change; no broker, no patch. `PER_SERVER_PRM_ALL_PROVIDERS` stays `false` (non-Entra escape hatch) |
+| Mongo command | 1.41 default | same, plus our `--wiredTigerCacheSizeGB=1` for a shared VM | intentional divergence (kept) |
+| OpenBao | 1.41 compose uses `-dev` | production forbids it | intentional divergence (kept) |
+| Root/app DB users | one `DOCUMENTDB_USERNAME` | 1.41 uses the same variable for root and app | intentional divergence: `MONGO_ROOT_PASSWORD` + least-privilege app user |
+
+**Not reconciled here (out of scope, tracked elsewhere):** the inner-nginx
+`proxy_buffering on` + 30 s `proxy_read_timeout` streaming risk (app image
+change; `S03/evidence/rebuild-stack/OPS-ACCEPTANCE.md`), and the nginx
+package advisory verdict recorded there.
+
 ## Required secrets (names only)
 
 Rendered by Ansible to `/etc/mcp-gateway/*.env` with mode `0400 root:root`;
@@ -44,7 +78,8 @@ From Infisical `prod:/services/mcp-gateway/`:
 - `SECRET_KEY` — immutable state; signs internal JWTs/session cookies and
   derives credential keys. Must be byte-identical across registry/auth.
 - `EGRESS_CREDENTIAL_ENCRYPTION_KEY` — immutable state; AEAD key for stored
-  egress credentials.
+  egress credentials. Required by **both** registry and auth-server env files
+  (1.41 gives the auth server its own secret-store client).
 - `AUTH_SERVER_NGINX_MARKER_SECRET` — required when egress auth is enabled.
 - `ENTRA_CLIENT_SECRET` — Entra token exchange.
 - `OPENBAO_ROLE_ID`, `OPENBAO_SECRET_ID` — issued by `openbao/bootstrap.sh`.

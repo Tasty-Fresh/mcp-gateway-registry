@@ -25,11 +25,13 @@ fail() { say "FAIL: $*"; FAIL=1; }
 
 # 1. Digest-addressable image variables -----------------------------------
 DIGEST_RE='@sha256:[0-9a-f]{64}$'
+# These mirror the org repositories documented in production.env.example.
+# Upstream 1.41.0 base: public.ecr.aws/p3v1o3c6/{registry,auth-server,mcpgw}:1.41.0.
 declare -A IMAGES=(
-    [MCP_REGISTRY_IMAGE]='ghcr.io/example/registry@sha256:0000000000000000000000000000000000000000000000000000000000000000'
-    [MCP_AUTH_IMAGE]='ghcr.io/example/auth-server@sha256:0000000000000000000000000000000000000000000000000000000000000000'
-    [MCP_MCPGW_IMAGE]='ghcr.io/example/mcpgw@sha256:0000000000000000000000000000000000000000000000000000000000000000'
-    [MCP_MONGO_IMAGE]='docker.io/mongo@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+    [MCP_REGISTRY_IMAGE]='ghcr.io/tasty-fresh/mcp-gateway-registry@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+    [MCP_AUTH_IMAGE]='ghcr.io/tasty-fresh/mcp-gateway-auth-server@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+    [MCP_MCPGW_IMAGE]='ghcr.io/tasty-fresh/mcp-gateway-mcpgw@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+    [MCP_MONGO_IMAGE]='docker.io/library/mongo@sha256:0000000000000000000000000000000000000000000000000000000000000000'
     [MCP_OPENBAO_IMAGE]='docker.io/openbao/openbao@sha256:0000000000000000000000000000000000000000000000000000000000000000'
 )
 for var in "${!IMAGES[@]}"; do
@@ -66,6 +68,10 @@ if [ "${#COMPOSE[@]}" -gt 0 ]; then
         MCP_SECRETS_DIR="$SECRETS" \
         MCP_DATA_ROOT="$DATA" \
         MCP_KEYFILE_DIR="$SECRETS" \
+        MCP_SCOPE_DIR="${SCRIPT_DIR}/../../scripts" \
+        MCP_SSRF_ALLOWED_CIDRS=192.168.100.0/24 \
+        MCP_SSRF_ALLOWED_HOSTS= \
+        MCP_PER_SERVER_PRM_ALL_PROVIDERS=false \
         MCP_REGISTRY_IMAGE="${IMAGES[MCP_REGISTRY_IMAGE]}" \
         MCP_AUTH_IMAGE="${IMAGES[MCP_AUTH_IMAGE]}" \
         MCP_MCPGW_IMAGE="${IMAGES[MCP_MCPGW_IMAGE]}" \
@@ -108,6 +114,23 @@ else
     fail "py_compile mongodb/init-app-user.py"
 fi
 find "$SCRIPT_DIR" -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+
+# 4b. 1.41 init contract guard --------------------------------------------
+if grep -q '/app/.venv/bin/python /app/scripts/init-mongodb-ce.py' "$COMPOSE_FILE"; then
+    say "OK   init uses the image venv interpreter"
+else
+    fail "init must call /app/.venv/bin/python (bare python lacks motor/pymongo)"
+fi
+if grep -q 'gateway-consumer.json:/app/scripts/gateway-consumer.json:ro' "$COMPOSE_FILE"; then
+    say "OK   gateway-consumer scope is mounted over the image copy"
+else
+    fail "gateway-consumer scope mount missing"
+fi
+if [ -f "${SCRIPT_DIR}/../../scripts/gateway-consumer.json" ]; then
+    say "OK   scripts/gateway-consumer.json present"
+else
+    fail "scripts/gateway-consumer.json missing"
+fi
 
 # 5. Caddyfile adaptation -------------------------------------------------
 if command -v caddy >/dev/null 2>&1; then
