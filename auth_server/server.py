@@ -10871,6 +10871,18 @@ async def _mcp_proxy_hop(
                 # resource_metadata is dropped rather than relayed to the client
                 # (same cross-resource-PRM protection as the vaulted-token path).
                 egress_token_injected = True
+            elif vend and vend.get("basic_value"):
+                # Operator HTTP Basic: inject the pre-encoded header only for the
+                # resolved backend; never forward caller credentials.
+                inject_header = vend.get("basic_header_name") or "Authorization"
+                forward_headers = {
+                    k: v
+                    for k, v in forward_headers.items()
+                    if k.lower() not in _EGRESS_STRIP_HEADERS
+                    and k.lower() != inject_header.lower()
+                }
+                forward_headers[inject_header] = vend["basic_value"]
+                egress_token_injected = True
             elif vend and vend.get("access_token"):
                 # Token is vaulted (consent done): strip the user's gateway
                 # credentials/identity and inject the vaulted upstream token.

@@ -18,6 +18,7 @@ Security model for POST /internal/egress-token:
   are checked against the live registration and write-time credential binding.
 """
 
+import base64
 import logging
 import re
 import secrets
@@ -130,6 +131,39 @@ _EGRESS_CONFIG_FIELDS: tuple[str, ...] = (
 # pat lifetime is mandatory and bounded: no "never expires". The cap defaults to
 # 30 days and is set by EGRESS_PAT_MAX_TTL_DAYS (settings.egress_pat_max_ttl_days).
 _PAT_MAX_TTL_SECONDS: int = 30 * 24 * 3600
+
+_BASIC_AUTH_METHOD = "basic"
+_BASIC_VAULT_PROVIDER = "basic"
+_BASIC_VAULT_PRINCIPAL = "server"
+
+
+def _validated_basic_username(raw: str | None) -> str:
+    username = (raw or "").strip()
+    if not username:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="egress_auth_mode='basic' requires basic_username")
+    if ":" in username or "\r" in username or "\n" in username:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="basic_username must not contain ':' or CR/LF")
+    return username
+
+
+async def _vend_basic_credential(server: dict, server_path: str, requested_upstream: str) -> "EgressTokenResponse":
+    username = ((server.get("egress_basic") or {}).get("username") or "").strip()
+    if not username:
+        return EgressTokenResponse(consent_required=True, mode="basic")
+    try:
+        stored = await get_secret_store().get_token(
+            _BASIC_AUTH_METHOD, _BASIC_VAULT_PRINCIPAL, _BASIC_VAULT_PROVIDER,
+            server_path, purpose=keys.EGRESS_PURPOSE,
+        )
+    except SecretStoreError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="egress credential store temporarily unavailable") from exc
+    if stored is None or not stored.access_token:
+        return EgressTokenResponse(consent_required=True, mode="basic")
+    if requested_upstream not in set(stored.bound_upstreams):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="upstream not bound to stored basic credential")
+    encoded = base64.b64encode(f"{username}:{stored.access_token}".encode()).decode("ascii")
+    return EgressTokenResponse(mode="basic", basic_header_name="Authorization", basic_value=f"Basic {encoded}")
+
 # RFC 9207 issuer identifiers are short URLs; cap what an operator may store.
 MAX_EXPECTED_ISSUER_LENGTH: int = 2048
 # What the gateway records next to a client_id it registered with RFC 7591 DCR,
@@ -621,6 +655,8 @@ class EgressTokenResponse(BaseModel):
         default=None,
         description="obo_exchange: audience-scoped scopes for the exchange request.",
     )
+    basic_header_name: str | None = Field(default=None, description="basic: header to inject (Authorization).")
+    basic_value: str | None = Field(default=None, description="basic: pre-encoded Basic header value.")
     # pat: the header the vended PAT is injected into and its value prefix,
     # derived at vend time from the server's Backend Auth scheme, so mcp_proxy
     # can build "<pat_header_name>: <pat_value_prefix><PAT>" instead of the
@@ -972,7 +1008,9 @@ async def vend_egress_token(
         return EgressTokenResponse(consent_required=True)
 
     egress_mode = server.get("egress_auth_mode")
-    if egress_mode not in ("oauth_user", "obo_exchange", "pat") or not server.get("egress_oauth"):
+    if egress_mode not in ("oauth_user", "obo_exchange", "pat", "basic"):
+        return EgressTokenResponse(consent_required=True)
+    if egress_mode != "basic" and not server.get("egress_oauth"):
         return EgressTokenResponse(consent_required=True)
 
     binding = mcp_proxy_route_binding(claims)
@@ -993,6 +1031,8 @@ async def vend_egress_token(
         )
     # The credential must have been approved for this exact destination.
     requested_upstream = approved_url
+    if egress_mode == "basic":
+        return await _vend_basic_credential(server, server_path, requested_upstream)
     egress_oauth = server["egress_oauth"]
     # Stored tools for a pre-consent tools/list (issue #1986). Built only on the
     # two consent-miss returns below, never for a successful vend.
@@ -1180,6 +1220,8 @@ class EgressConfigRequest(BaseModel):
     # before the user connects (issue #1986). Like every field here, omitting it
     # on a POST resets it, because the request replaces the whole config.
     list_tools_before_consent: bool = False
+    basic_username: str | None = None
+    basic_password: str | None = None
     # oauth_user with a dynamic-client-registration provider only: register a new
     # client even when the stored one still fits (e.g. the provider revoked it).
     # Ignored by every other provider and mode.
@@ -1192,6 +1234,7 @@ def _egress_config_view(server: dict) -> dict:
     return {
         "path": server.get("path"),
         "egress_auth_mode": server.get("egress_auth_mode", "none"),
+        "basic_username": (server.get("egress_basic") or {}).get("username"),
         "egress_provider": eo.get("provider"),
         "scopes": eo.get("scopes", []),
         "target_audience": eo.get("target_audience"),
@@ -1735,6 +1778,7 @@ async def configure_egress_auth(
     if body.egress_auth_mode == "none":
         server["egress_auth_mode"] = "none"
         server["egress_oauth"] = None
+        server["egress_basic"] = None
     elif body.egress_auth_mode == "oauth_user":
         eo = build_oauth_provider_config(
             provider=body.egress_provider,
@@ -1775,6 +1819,27 @@ async def configure_egress_auth(
             "target_audience": target,
             "scopes": body.scopes,
         }
+    elif body.egress_auth_mode == "basic":
+        username = _validated_basic_username(body.basic_username)
+        password = body.basic_password or ""
+        if not password:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="egress_auth_mode='basic' requires basic_password")
+        try:
+            destinations = await registered_destinations(server, server_path)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="server versions are not available") from exc
+        now = datetime.now(UTC)
+        token = StoredToken(access_token=password, token_type="Basic", created_at=now.isoformat(), bound_upstreams=destinations)
+        try:
+            await get_secret_store().put_token(
+                _BASIC_AUTH_METHOD, _BASIC_VAULT_PRINCIPAL, _BASIC_VAULT_PROVIDER,
+                server_path, token, purpose=keys.EGRESS_PURPOSE,
+            )
+        except SecretStoreError as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="secret store unavailable") from exc
+        server["egress_auth_mode"] = "basic"
+        server["egress_oauth"] = None
+        server["egress_basic"] = {"username": username}
     elif body.egress_auth_mode == "pat":
         # pat needs only a provider slug as the vault-namespace/display key. No
         # SSRF check, no client_secret, no resolve_provider (there is no OAuth
