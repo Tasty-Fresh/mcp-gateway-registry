@@ -338,7 +338,7 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
     },
     custom_headers: [] as Array<{ name: string; value: string }>,
     // Egress auth to the upstream (admin config).
-    egress_auth_mode: 'none' as 'none' | 'oauth_user' | 'obo_exchange' | 'pat',
+    egress_auth_mode: 'none' as 'none' | 'oauth_user' | 'obo_exchange' | 'pat' | 'basic',
     egress_provider: '',
     egress_client_id: '',
     egress_client_secret: '',  // write-only; blank on edit keeps the stored one
@@ -349,6 +349,8 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
     egress_custom_resource: '',  // RFC 8707 resource indicator (optional)
     egress_expected_issuer: '',  // RFC 9207 issuer of the provider (optional)
     egress_target_audience: '',
+    egress_basic_username: '',
+    egress_basic_password: '',
     egress_list_tools_before_consent: false,  // issue #1986, oauth_user and pat only
     egress_re_register: false,  // one-shot: register a new client (atlassian-rovo)
     // Discovery Identity (OAuth 2.1) — an independent flag under Backend Auth.
@@ -1394,6 +1396,8 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
         egress_custom_resource: serverDetails.egress_oauth?.custom_resource || '',
         egress_expected_issuer: serverDetails.egress_oauth?.expected_issuer || '',
         egress_target_audience: serverDetails.egress_oauth?.target_audience || '',
+        egress_basic_username: (serverDetails as any).egress_basic?.username || '',
+        egress_basic_password: '',
         egress_list_tools_before_consent: serverDetails.egress_list_tools_before_consent === true,
         egress_re_register: false,
         oauth_discovery_enabled: serverDetails.oauth_discovery?.enabled === true,
@@ -1451,6 +1455,8 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
         egress_custom_resource: '',
         egress_expected_issuer: '',
         egress_target_audience: '',
+        egress_basic_username: '',
+        egress_basic_password: '',
         egress_list_tools_before_consent: false,
         egress_re_register: false,
         oauth_discovery_enabled: false,

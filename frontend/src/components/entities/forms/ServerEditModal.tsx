@@ -47,7 +47,7 @@ export interface ServerEditForm {
   local_runtime: LocalRuntimeFormData;
   custom_headers: Array<{ name: string; value: string }>;
   // Egress auth to the upstream (admin config). 'none' | 'oauth_user' | 'obo_exchange' | 'pat'.
-  egress_auth_mode: 'none' | 'oauth_user' | 'obo_exchange' | 'pat';
+  egress_auth_mode: 'none' | 'oauth_user' | 'obo_exchange' | 'pat' | 'basic';
   // oauth_user (3LO vault) fields:
   egress_provider: string;
   egress_client_id: string;
@@ -61,6 +61,9 @@ export interface ServerEditForm {
   egress_expected_issuer: string; // RFC 9207 issuer of the provider (optional)
   // obo_exchange (same-IdP OBO hop 1) field:
   egress_target_audience: string;
+  // basic (operator HTTP Basic) fields. Password is write-only.
+  egress_basic_username: string;
+  egress_basic_password: string;
   // oauth_user and pat: list stored tools before a user connects (issue #1986).
   egress_list_tools_before_consent: boolean;
   // oauth_user with a dynamic-client-registration provider (atlassian-rovo): ask the
@@ -434,6 +437,7 @@ const ServerEditModal: React.FC<ServerEditModalProps> = ({
                     <option value="oauth_user">Per-user OAuth (3LO)</option>
                     <option value="obo_exchange">OBO exchange (same IdP)</option>
                     <option value="pat">Per-user PAT / API key</option>
+                    <option value="basic">Operator HTTP Basic</option>
                   </select>
                 </div>
                 {LIST_BEFORE_CONSENT_MODES.includes(form.egress_auth_mode) && (
@@ -483,6 +487,33 @@ const ServerEditModal: React.FC<ServerEditModalProps> = ({
                       Must differ from the gateway&apos;s own IdP client id.
                     </p>
                   </div>
+                )}
+                {form.egress_auth_mode === 'basic' && (
+                  <>
+                    <div>
+                      <label className={LABEL}>Basic Username</label>
+                      <input
+                        type="text"
+                        value={form.egress_basic_username}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, egress_basic_username: e.target.value }))
+                        }
+                        className={FIELD}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL}>Basic Password</label>
+                      <input
+                        type="password"
+                        value={form.egress_basic_password}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, egress_basic_password: e.target.value }))
+                        }
+                        placeholder="leave blank to keep current"
+                        className={FIELD}
+                      />
+                    </div>
+                  </>
                 )}
                 {form.egress_auth_mode === 'pat' && (
                   <div>

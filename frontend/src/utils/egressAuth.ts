@@ -81,6 +81,8 @@ export interface EgressConfigFormFields {
   egress_custom_resource: string;
   egress_expected_issuer: string;
   egress_target_audience: string;
+  egress_basic_username: string;
+  egress_basic_password: string;
   egress_list_tools_before_consent: boolean;
   // Only meaningful for a dynamic-client-registration provider (atlassian-rovo).
   egress_re_register: boolean;
@@ -115,6 +117,13 @@ export function buildEgressConfigBody(form: EgressConfigFormFields): Record<stri
     .split(/[,\s]+/)
     .map(s => s.trim())
     .filter(Boolean);
+  if (mode === 'basic') {
+    return {
+      egress_auth_mode: 'basic',
+      basic_username: form.egress_basic_username.trim(),
+      basic_password: form.egress_basic_password,
+    };
+  }
   if (mode === 'obo_exchange') {
     return {
       egress_auth_mode: 'obo_exchange',

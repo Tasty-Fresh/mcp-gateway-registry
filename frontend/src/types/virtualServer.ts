@@ -22,6 +22,16 @@ export interface ToolMapping {
   description_override?: string | null;
 }
 
+export const TOOL_NAMESPACE_SEPARATOR = '__';
+
+export function buildEffectiveToolName(mapping: ToolMapping): string {
+  if (mapping.alias) return mapping.alias;
+  const base = (mapping.backend_server_path || '').replace(/^\/+/, '').split(':', 1)[0];
+  return `${base}${TOOL_NAMESPACE_SEPARATOR}${mapping.tool_name}`;
+}
+
+
+
 
 /**
  * Per-tool scope override for fine-grained access control.
