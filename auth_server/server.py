@@ -1304,6 +1304,7 @@ def _attach_registry_ui_token(
     auth_method: str,
     client_id: str,
     egress_user: str = "",
+    scopes: list[str] | None = None,
 ) -> None:
     """Mint and attach the X-Internal-Token-Registry for the registry /api/ hop.
 
@@ -1311,9 +1312,10 @@ def _attach_registry_ui_token(
     into this /validate subrequest -- i.e. this validation backs a registry /api/
     request, not an MCP-proxy or other location. Carries its own header
     (X-Internal-Token-Registry) distinct from the /mcp-proxy hop's X-Internal-Token,
-    so the two never collide on a shared /validate response. The token is a thin
-    identity assertion (sub/session_id/groups/auth_method/client_id); the registry
-    resolves entitlements server-side. If minting fails (e.g. empty subject), no
+    so the two never collide on a shared /validate response. The token binds the
+    caller's identity AND their resolved effective scopes (``scopes``), so the
+    registry's per-user catalogue and authorization match this /validate result,
+    including local role bindings. If minting fails (e.g. empty subject), no
     token is attached: the registry then rejects (fail-closed) rather than trusting
     unsigned headers.
 
@@ -1321,9 +1323,9 @@ def _attach_registry_ui_token(
     when nginx also force-set the matching ``X-Validate-Source-Secret``, the same
     gate the generic-proxy token uses. A direct auth-server caller gets no token.
 
-    A session-backed caller's token carries no groups: the registry resolves
-    them from the session store whenever ``session_id`` is set and never reads
-    the claim, so encoding them would only grow the auth_request response.
+    A session-backed caller's token carries no groups (the registry resolves them
+    from the session store) but still carries the resolved scopes, which /validate
+    computed from the same session groups plus active bindings.
     """
     if not request.headers.get("X-Registry-Api-Auth"):
         return
@@ -1341,6 +1343,7 @@ def _attach_registry_ui_token(
             auth_method=auth_method,
             client_id=client_id,
             egress_user=egress_user,
+            resolved_scopes=scopes,
         )
     except ValueError as exc:
         logger.error(f"/validate: could not mint registry-ui token: {exc}")
@@ -4929,6 +4932,7 @@ async def _validate_request(request: Request):
                     groups=[],
                     auth_method="federation-static",
                     client_id="federation-static",
+                    scopes=federation_scopes,
                 )
 
                 return _enforce_validate_header_budget(response, "federation-peer")
@@ -4999,6 +5003,7 @@ async def _validate_request(request: Request):
                         groups=identity["groups"],
                         auth_method="network-trusted",
                         client_id=identity["client_id"],
+                        scopes=identity["scopes"],
                     )
 
                     return _enforce_validate_header_budget(response, identity["username"])
@@ -6033,6 +6038,11 @@ async def _validate_request(request: Request):
             auth_method=_canon_auth_method,
             client_id=validation_result.get("client_id") or "",
             egress_user=_egress_user,
+            # The resolved effective scopes (group scopes unioned with active
+            # local role bindings) that THIS /validate authorized with. The
+            # registry consumes them as the authoritative per-user catalogue
+            # context, so its listing cannot drift from the /validate result.
+            scopes=user_scopes,
         )
 
         return _enforce_validate_header_budget(

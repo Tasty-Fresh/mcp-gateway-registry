@@ -650,6 +650,43 @@ local function _append_mapping_tools_for_backend(enriched_tools, mapping, backen
 end
 
 
+-- Decide whether the caller may invoke one mapped tool. Discovery must never
+-- advertise a tool the invocation path would refuse, so the mapping fallback
+-- (used when a backend's live tools/list failed) re-uses the exact grant check
+-- _authorize_backend performs for a tools/call. Any outcome other than AUTH_OK
+-- -- denied, a failed/unverifiable check, or a missing token -- omits the tool
+-- (fail-closed). This closes the leak where an unavailable backend fell back to
+-- unfiltered mapping metadata and listed tools the caller's role did not grant.
+local function _authorize_mapping_tool(backend_location, tool)
+    local body = cjson.encode({
+        jsonrpc = "2.0",
+        id = "ml-" .. (ngx.var.request_id or "0"),
+        method = "tools/call",
+        params = { name = tool.original_name or tool.name, arguments = {} },
+    })
+    ngx.req.clear_header("X-MCP-Server-Version")
+    return _authorize_backend(backend_location, body) == AUTH_OK
+end
+
+
+-- Append only the mapped tools the caller is authorized to call. Used wherever
+-- the aggregator answers from the mapping file instead of a live backend list.
+local function _append_authorized_mapping_tools(enriched_tools, mapping, backend_location)
+    local allowed = { tools = {} }
+    for _, tool in ipairs(mapping.tools or {}) do
+        if tool.backend_location == backend_location then
+            if _authorize_mapping_tool(backend_location, tool) then
+                allowed.tools[#allowed.tools + 1] = tool
+            else
+                ngx.log(ngx.WARN, "Omitting mapping tool ", tostring(tool.name), " from ",
+                    backend_location, ": caller lacks the tools/call grant")
+            end
+        end
+    end
+    _append_mapping_tools_for_backend(enriched_tools, allowed, backend_location)
+end
+
+
 -- Outcomes of one backend's discovery-list fetch. Every aggregator classifies
 -- backends with the SAME function so tools, resources and prompts cannot
 -- disagree about what an empty, unsupported, pending-consent or failed backend
@@ -1512,7 +1549,7 @@ local function _append_checked_mapping_tools(enriched_tools, mapping, backend_lo
             end
         end
     end
-    _append_mapping_tools_for_backend(enriched_tools, { tools = valid }, backend_location)
+    _append_authorized_mapping_tools(enriched_tools, { tools = valid }, backend_location)
 end
 
 
@@ -1624,7 +1661,9 @@ local function _handle_tools_list(request_id, mapping, user_scopes_str, client_s
                 -- never cache this per-credential state.
                 answered = true
                 cacheable = false
-                _append_mapping_tools_for_backend(enriched_tools, mapping, result.location)
+                -- Advertise only mapped tools whose tools/call grant the caller
+                -- actually holds; discovery must not exceed invocation.
+                _append_authorized_mapping_tools(enriched_tools, mapping, result.location)
             elseif result.outcome == LIST_UNSUPPORTED then
                 answered = true
             elseif result.outcome == LIST_DENIED then
@@ -1644,7 +1683,10 @@ local function _handle_tools_list(request_id, mapping, user_scopes_str, client_s
                     answered = true
                     ngx.log(ngx.WARN, "Backend tools/list fetch failed for ", result.location,
                         " -- falling back to mapping file metadata for this backend")
-                    _append_mapping_tools_for_backend(enriched_tools, mapping, result.location)
+                    -- The backend is unavailable, so there is no live list to
+                    -- filter; authorize each mapped tool's tools/call and append
+                    -- only the granted ones (fail-closed on any non-OK check).
+                    _append_authorized_mapping_tools(enriched_tools, mapping, result.location)
                 end
             end
         end
@@ -2824,6 +2866,8 @@ if _G._VR_TEST then
     _M._with_mcp_app_ui_domains = _with_mcp_app_ui_domains
     _M._handle_resources_read = _handle_resources_read
     _M._append_mapping_tools_for_backend = _append_mapping_tools_for_backend
+    _M._append_authorized_mapping_tools = _append_authorized_mapping_tools
+    _M._authorize_mapping_tool = _authorize_mapping_tool
     _M._handle_tools_list = _handle_tools_list
     _M._virtual_capabilities = _virtual_capabilities
     _M._handle_discover = _handle_discover

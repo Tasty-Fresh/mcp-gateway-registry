@@ -8,12 +8,15 @@ matching ``X-Validate-Source-Secret``. nginx forwards the token to the registry 
 verified claims as the source of truth for identity, ignoring the forgeable inbound
 ``X-User`` / ``X-Scopes`` / ``X-Groups`` headers.
 
-The token is a *thin identity assertion*: it binds who the caller is
-(``sub``/``session_id``/``groups``/``auth_method``/``client_id``), NOT their resolved
-entitlements. ``nginx_proxied_auth`` derives groups->scopes->permissions server-side
-(mirroring the cookie path). A session-backed caller's token carries no groups (they
-come from the session store), so it stays small; a bearer caller's token carries the
-groups once and grows with them, up to the auth server's 40 KiB mint limit.
+The token binds who the caller is (``sub``/``session_id``/``groups``/
+``auth_method``/``client_id``) AND, when the auth_server resolved entitlements,
+the caller's effective scope set (``scopes_resolved: true`` + ``scopes``).
+``nginx_proxied_auth`` uses that resolved set as the authoritative authorization
+context (it already includes local role bindings), keeping the registry's
+per-user catalogue identical to the ``/validate`` result; ``groups`` stays an
+eligibility/audit input. A token from an older auth_server omits the marker, and
+the registry then derives scopes from groups as before. A session-backed caller's
+token carries no groups (they come from the session store), so it stays small.
 
 This module is the registry's own verifier (mirroring ``registry/auth/internal.py``);
 it deliberately does NOT import from ``auth_server/`` -- the two are separate services
@@ -81,7 +84,9 @@ def verify_registry_ui_token(token: str) -> dict:
 
     Returns:
         The verified claims: ``sub``, ``session_id``, ``groups``, ``auth_method``,
-        ``client_id`` (plus standard JWT claims).
+        ``client_id``, and -- when the auth_server resolved entitlements -- the
+        authoritative ``scopes`` list with ``scopes_resolved: true`` (plus standard
+        JWT claims).
 
     Raises:
         HTTPException: 500 if ``SECRET_KEY`` is unset (configuration error); 401 on

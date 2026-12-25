@@ -302,6 +302,56 @@ do
 end
 
 -- ---------------------------------------------------------------------------
+-- S03.5 catalogue-authz regression: when a backend's live tools/list fails the
+-- fallback must not advertise mapped tools the caller's role does not grant.
+-- Reproduces the n8n case (mock-a down -> add/stream leaked from mapping).
+print("test: unavailable-backend mapping fallback lists only granted tools")
+do
+    reset_backend_list_cache()
+    ngx.var.auth_user = "alice"
+    dict._store["tools_enriched::srv_fb:5:alice"] = nil
+    local mapping = { required_scopes = nil, tools = {
+        { name = "mock-a__echo", original_name = "echo",
+          backend_location = "/_vs_backend_down_fb", backend_server_path = "/down_fb",
+          inputSchema = { type = "object" } },
+        { name = "mock-a__add", original_name = "add",
+          backend_location = "/_vs_backend_down_fb", backend_server_path = "/down_fb",
+          inputSchema = { type = "object" } },
+        { name = "mock-a__stream", original_name = "stream",
+          backend_location = "/_vs_backend_down_fb", backend_server_path = "/down_fb",
+          inputSchema = { type = "object" } },
+    } }
+    capture_responses = {}
+    capture_responses["/_vs_backend_down_fb"] = { status = 500, body = "" }
+    -- The caller's effective grant allows echo only. The fallback must authorize
+    -- each mapped tool's tools/call and omit add/stream.
+    capture_handler = function(loc)
+        if loc ~= "/_vs_auth_backend_down_fb" then return nil end
+        local body = _G.ngx.req._headers["X-Body"]
+        local ok, req = pcall(cjson.decode, body or "")
+        if ok and req.method == "tools/call" then
+            if req.params and req.params.name == "echo" then
+                return { status = 200, header = { ["X-Internal-Token"] = "signed" } }
+            end
+            return { status = 403 }
+        end
+        return { status = 200, header = { ["X-Internal-Token"] = "signed" } }
+    end
+
+    local resp = M._handle_tools_list("1", mapping, "", nil, "srv_fb")
+    local decoded = cjson.decode(resp)
+    local names = {}
+    for _, t in ipairs((decoded.result and decoded.result.tools) or {}) do
+        names[t.name] = true
+    end
+    check(names["mock-a__echo"] == true, "granted echo listed from fallback")
+    check(names["mock-a__add"] == nil, "ungranted add omitted from fallback list")
+    check(names["mock-a__stream"] == nil, "ungranted stream omitted from fallback list")
+    check(dict._store["tools_enriched::srv_fb:5:alice"] == nil, "filtered fallback is not cached")
+    capture_handler = nil
+end
+
+-- ---------------------------------------------------------------------------
 print("test: egress discovery failure never presents mapping-only tools as available")
 do
     reset_backend_list_cache()

@@ -62,6 +62,38 @@ class TestMintVerifyRoundTrip:
         assert claims["groups"] == ["mcp-registry-admin"]
         assert claims["session_id"] == ""
 
+    def test_bearer_resolved_scopes_round_trip(self) -> None:
+        """The authoritative effective scopes (incl. local bindings) cross the
+        boundary and are marked resolved, so the registry uses them as-is."""
+        token = mint_registry_ui_token(
+            subject="n8n-workflow",
+            session_id="",
+            groups=["n8n-runtime"],
+            auth_method="entra",
+            client_id="",
+            resolved_scopes=["gateway-consumer-n8n"],
+        )
+        claims = verify_registry_ui_token(token)
+        assert claims["scopes"] == ["gateway-consumer-n8n"]
+        assert claims["scopes_resolved"] is True
+        assert claims["groups"] == ["n8n-runtime"]
+
+    def test_session_backed_resolved_scopes_round_trip_without_groups(self) -> None:
+        """A session token omits groups but still carries the resolved scopes."""
+        token = mint_registry_ui_token(
+            subject="alice",
+            session_id="sess-xyz",
+            groups=[],
+            auth_method="session_cookie",
+            client_id="",
+            resolved_scopes=["gateway-consumer-n8n"],
+        )
+        claims = verify_registry_ui_token(token)
+        assert claims["session_id"] == "sess-xyz"
+        assert claims["scopes"] == ["gateway-consumer-n8n"]
+        assert claims["scopes_resolved"] is True
+        assert claims["groups"] == []
+
 
 class TestCrossServiceRejection:
     """A token minted with a DIFFERENT SECRET_KEY (a mismatched deploy, or a forged

@@ -600,9 +600,12 @@ async def _derive_user_context(
     authorization result regardless of how the user was authenticated.
 
     The two callers differ only in how they obtain `scopes`: the cookie path
-    derives scopes from `groups` via `map_cognito_groups_to_scopes`; the
-    header path uses pre-computed scopes forwarded from the auth_server in
-    `X-Scopes`. Both should equal each other for the same user — see #933.
+    derives scopes from `groups` via `map_cognito_groups_to_scopes`; the signed
+    request path uses the auth_server's resolved effective scopes (the
+    `scopes_resolved` claim, which already unions group scopes with active local
+    role bindings). Both should equal each other for the same user — see #933 —
+    and the resolved claim is what keeps the signed path from dropping local
+    bindings the cookie path could never see.
 
     `auth_method == "federation-static"` short-circuits to a no-access
     context (federation static tokens get scoped access via separate routing,
@@ -677,17 +680,29 @@ async def _resolve_context_from_groups(
     client_id: str = "",
     egress_user: str = "",
     email: str = "",
+    resolved_scopes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Derive the canonical user_context from groups, server-side.
 
     Single source of truth shared by ``enhanced_auth`` (cookie path) and
-    ``nginx_proxied_auth`` (signed-token path): both map the same ``groups`` to
-    scopes via ``map_cognito_groups_to_scopes`` and then ``_derive_user_context``,
-    so a given user produces an identical authorization result regardless of how
-    they were authenticated (guards #933).
+    ``nginx_proxied_auth`` (signed-token path). Callers that hold an
+    auth-server-resolved effective scope set pass it as ``resolved_scopes``;
+    otherwise scopes are mapped from ``groups`` via
+    ``map_cognito_groups_to_scopes``. ``resolved_scopes`` is the union of group
+    scopes and active local role bindings that ``/validate`` authorized with, so
+    the signed-token path reproduces exactly that authorization rather than
+    silently dropping the bindings (the catalogue leak this closes). ``groups``
+    is always kept as an eligibility/audit input either way.
     """
-    scopes = await map_cognito_groups_to_scopes(groups)
-    logger.info(f"User {username} with {len(groups)} groups mapped to {len(scopes)} scopes")
+    if resolved_scopes is not None:
+        scopes = list(resolved_scopes)
+        logger.info(
+            f"User {username} using {len(scopes)} auth-server-resolved scopes "
+            f"({len(groups)} groups kept for eligibility)"
+        )
+    else:
+        scopes = await map_cognito_groups_to_scopes(groups)
+        logger.info(f"User {username} with {len(groups)} groups mapped to {len(scopes)} scopes")
     if not groups:
         logger.warning(
             f"User {username} has no groups! This user may not have proper group assignments."
@@ -705,29 +720,77 @@ async def _resolve_context_from_groups(
     )
 
 
+def _resolved_scopes_from_claims(
+    claims: dict[str, Any],
+) -> list[str] | None:
+    """Return the signed token's authoritative effective scopes, or None.
+
+    A token minted by an auth_server that resolved entitlements carries
+    ``scopes_resolved: true`` and a ``scopes`` list holding the effective set
+    (group scopes unioned with active local role bindings). That list is the
+    authoritative catalogue/authorization context for the signed-request path.
+
+    A token from an older auth_server omits the marker; ``None`` then means
+    "fall back to groups->scopes" (rolling-deploy compatibility), preserving the
+    pre-change behaviour for that token shape only.
+
+    The claim drives authorization, so it is type-validated and rejected on a
+    malformed/forged shape -- never coerced (a bare string must not become a
+    one-element allowlist).
+
+    Raises:
+        ValueError: The marker is present but not boolean true, or ``scopes`` is
+            not a list of strings.
+    """
+    if "scopes_resolved" not in claims:
+        return None
+    if claims.get("scopes_resolved") is not True:
+        raise ValueError("scopes_resolved claim is present but not boolean true")
+    scopes = claims.get("scopes")
+    if not isinstance(scopes, list) or not all(isinstance(item, str) for item in scopes):
+        raise ValueError("resolved scopes claim is not a list of strings")
+    return list(scopes)
+
+
 async def _context_from_internal_token(
     request: Request,
     token: str,
 ) -> dict[str, Any]:
     """Verify the registry-UI internal token and resolve the user_context.
 
-    The token is a thin identity assertion; entitlements are resolved server-side
-    here, mirroring the cookie path:
+    Identity comes from the signed token; the effective authorization context is
+    the scope set ``/validate`` authorized with, carried as ``scopes_resolved``
+    + ``scopes`` so the registry cannot drift from it:
 
     - Session-backed callers (``session_id`` present): resolve live groups from the
-      session store. If the session does not resolve (missing/expired/store-error),
-      this is a hard 401 -- we do NOT fall back to claim groups, header trust, or the
-      cookie. The session record's ``auth_method``/``provider`` are used (not the
-      claim's, whose ``auth_method`` is the transport ``"session_cookie"``), for
-      audit-label parity with the cookie-direct path.
+      session store for group eligibility/audit. If the session does not resolve
+      (missing/expired/store-error), this is a hard 401 -- we do NOT fall back to
+      claim groups, header trust, or the cookie. The session record's
+      ``auth_method``/``provider`` are used (not the claim's, whose
+      ``auth_method`` is the transport ``"session_cookie"``), for audit-label
+      parity with the cookie-direct path.
     - Bearer/static-token callers (no ``session_id``): use the claim's ``groups``
-      directly -- the auth_server is the single point of group enrichment.
+      for group eligibility -- the auth_server is the single point of group
+      enrichment.
 
-    Raises HTTPException(401) on any token failure (verification raises it directly).
+    In both cases the scopes come from the token's resolved claim when present.
+    The pre-change behaviour (derive scopes from groups) is used only for a token
+    minted before the resolved-scopes claim existed.
+
+    Raises HTTPException(401) on any token failure (verification raises it
+    directly), and on a malformed resolved-scopes claim.
     """
     claims = verify_registry_ui_token(token)  # raises 401/500 on failure
     username = claims.get("sub") or ""
     session_id = claims.get("session_id") or ""
+    try:
+        resolved_scopes = _resolved_scopes_from_claims(claims)
+    except ValueError as exc:
+        logger.warning("signed-token auth: rejecting malformed resolved scopes claim: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        ) from exc
 
     if session_id:
         session_data = await _store_resolve_session(session_id)
@@ -751,10 +814,12 @@ async def _context_from_internal_token(
             egress_user=claims.get("egress_user") or "",
             # Human-readable email for audit records (from the session or claim).
             email=session_data.get("email") or claims.get("email") or "",
+            resolved_scopes=resolved_scopes,
         )
 
     # No session row (bearer / IdP-JWT / static-token caller): trust the claim's
-    # groups (signed by the auth_server, the single enrichment point).
+    # groups (signed by the auth_server, the single enrichment point) and use the
+    # signed resolved scopes for the effective authorization context.
     auth_method = claims.get("auth_method") or ""
     return await _resolve_context_from_groups(
         username=username,
@@ -765,6 +830,7 @@ async def _context_from_internal_token(
         egress_user=claims.get("egress_user") or "",
         # Human-readable email for audit records when the claim carries it.
         email=claims.get("email") or "",
+        resolved_scopes=resolved_scopes,
     )
 
 

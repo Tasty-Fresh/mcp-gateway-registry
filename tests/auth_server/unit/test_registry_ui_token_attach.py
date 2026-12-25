@@ -5,6 +5,9 @@
 - A session-backed caller's token carries no groups (the registry resolves
   them from the session store); a bearer caller's token carries them all
   (issue #1939).
+- Both carry ``scopes``/``scopes_resolved: true`` so the registry uses the
+  /validate-resolved effective scopes (group scopes + local bindings) rather
+  than re-deriving them from groups (S03.5 catalogue-authz fix).
 - A group set too large for nginx's /validate header buffer fails /validate
   with a 500 instead of minting.
 - A /validate response whose headers would overflow that buffer is refused.
@@ -46,6 +49,7 @@ def _attach(
     headers: dict[str, str],
     session_id: str = "",
     groups: list[str] = _GROUPS,
+    scopes: list[str] | None = None,
 ) -> _Resp:
     resp = _Resp()
     with patch.dict(os.environ, {"SECRET_KEY": _SECRET}, clear=False):
@@ -57,6 +61,7 @@ def _attach(
             groups=list(groups),
             auth_method="keycloak",
             client_id="cid",
+            scopes=scopes,
         )
     return resp
 
@@ -87,7 +92,26 @@ def test_no_mint_when_nginx_marker_missing_or_mismatched(marker):
 def test_bearer_caller_token_carries_all_groups():
     resp = _attach(_nginx_headers())
 
-    assert _claims(resp)["groups"] == _GROUPS
+    claims = _claims(resp)
+    assert claims["groups"] == _GROUPS
+    # No resolved scopes supplied -> empty effective set, still marked resolved so
+    # the registry does not re-derive from groups for a current token.
+    assert claims["scopes"] == []
+    assert claims["scopes_resolved"] is True
+
+
+def test_bearer_caller_token_carries_resolved_effective_scopes():
+    """The token binds the /validate-resolved scopes (incl. local bindings)."""
+    resp = _attach(
+        _nginx_headers(),
+        groups=["n8n-runtime"],
+        scopes=["gateway-consumer-n8n"],
+    )
+
+    claims = _claims(resp)
+    assert claims["scopes"] == ["gateway-consumer-n8n"]
+    assert claims["scopes_resolved"] is True
+    assert claims["groups"] == ["n8n-runtime"]
 
 
 def test_session_caller_token_stays_small_whatever_the_group_count():
@@ -95,6 +119,24 @@ def test_session_caller_token_stays_small_whatever_the_group_count():
 
     claims = _claims(resp)
     assert (claims["session_id"], claims["groups"]) == ("sess-123", [])
+    assert claims["scopes_resolved"] is True
+    assert len(resp.headers["X-Internal-Token-Registry"]) < 1024
+
+
+def test_session_caller_token_carries_resolved_scopes_without_groups():
+    """Session tokens omit groups but still carry the resolved effective scopes,
+    which /validate computed from the session groups plus active bindings."""
+    resp = _attach(
+        _nginx_headers(),
+        session_id="sess-123",
+        groups=_OVERSIZED_GROUPS,
+        scopes=["gateway-consumer-n8n"],
+    )
+
+    claims = _claims(resp)
+    assert claims["groups"] == []
+    assert claims["scopes"] == ["gateway-consumer-n8n"]
+    assert claims["scopes_resolved"] is True
     assert len(resp.headers["X-Internal-Token-Registry"]) < 1024
 
 

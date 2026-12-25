@@ -398,23 +398,31 @@ def mint_registry_ui_token(
     auth_method: str,
     client_id: str,
     egress_user: str = "",
+    resolved_scopes: list[str] | None = None,
 ) -> str:
     """Mint the per-request registry /api/ token in /validate's 200 path.
 
-    A thin identity assertion: it binds *who* the caller is, NOT their resolved
-    entitlements. The registry derives groups->scopes->permissions server-side
-    (mirroring its cookie path), so no scopes are encoded.
+    Binds *who* the caller is AND the caller's resolved effective entitlements.
+    ``/validate`` has already computed the effective scope set: the group->scope
+    mapping plus every active local role binding (see
+    ``resolve_roles_for_request``). Carrying that same set in the signed token is
+    what keeps the registry's per-user catalogue and authorization identical to
+    the /validate result. Re-deriving scopes on the registry from ``groups`` alone
+    silently drops local role bindings there, which is exactly the catalogue leak
+    this token contract closes.
+
+    ``resolved_scopes`` is therefore the AUTHORITATIVE effective scope list when
+    present. The token also carries ``scopes_resolved: true`` so the registry can
+    tell a resolved claim from an older token that encoded no scopes (rolling
+    deploy: an older auth_server omits the marker and the registry falls back to
+    group resolution). ``groups`` stays on the token for group eligibility and
+    audit; a session-backed caller's groups still come from the session store on
+    the registry side.
 
     ``session_id`` is the opaque server-side session identifier for browser/
-    session-backed callers (the registry resolves live groups via the session
-    store); it is empty for bearer/IdP-JWT and static-token callers, which have
-    no session row and instead rely on the ``groups`` claim. ``groups`` is the
-    fallback for those non-session callers, so the token grows with their group
-    count.
-
-    ``egress_user`` is the CANONICAL per-user egress vault id (OIDC ``sub``). The
-    registry's consent-write path keys the vault on this; it must match the value
-    the vend path reads from the mcp-proxy token so one human maps to one bucket.
+    session-backed callers; it is empty for bearer/IdP-JWT and static-token
+    callers. ``egress_user`` is the CANONICAL per-user egress vault id (OIDC
+    ``sub``).
 
     ``_mint_internal_token`` refuses an empty subject (fail-closed): if minting
     raises, /validate attaches no token and the registry rejects the request
@@ -425,10 +433,11 @@ def mint_registry_ui_token(
         InternalTokenTooLargeError: The minted token exceeds
             ``INTERNAL_TOKEN_MAX_BYTES`` (see ``_mint_internal_token``).
     """
+    scopes = list(resolved_scopes or [])
     return _mint_internal_token(
         audience=MCP_REGISTRY_UI_AUDIENCE,
         subject=subject,
-        scopes=[],
+        scopes=scopes,
         extra_claims={
             "session_id": session_id or "",
             "groups": list(groups or []),
@@ -436,6 +445,9 @@ def mint_registry_ui_token(
             "client_id": client_id or "",
             "egress_user": egress_user or "",
             "token_use": MCP_REGISTRY_UI_TOKEN_USE,
+            # Marks ``scopes`` as the resolved effective set (group scopes union
+            # active local bindings), not merely the groups-derived subset.
+            "scopes_resolved": True,
         },
     )
 

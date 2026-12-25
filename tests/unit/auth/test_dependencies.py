@@ -108,11 +108,16 @@ def _mint_registry_token(
     groups: list[str] | None = None,
     auth_method: str = "keycloak",
     client_id: str = "",
+    scopes: list[str] | None = None,
+    scopes_resolved: bool = False,
 ) -> str:
     """Mint a registry-UI token the way auth_server's /validate would.
 
     Mirrors auth_server.internal_request_token.mint_registry_ui_token without
-    importing the auth-server package into registry tests.
+    importing the auth-server package into registry tests. ``scopes_resolved``
+    models a current auth_server token whose ``scopes`` are the resolved effective
+    set (group scopes + active local bindings); a plain ``scopes: []`` with no
+    marker models an older token, which the registry resolves from groups.
     """
     import time
 
@@ -123,7 +128,7 @@ def _mint_registry_token(
         "iss": "mcp-auth-server",
         "aud": "mcp-registry-ui",
         "sub": subject,
-        "scopes": [],
+        "scopes": list(scopes or []),
         "session_id": session_id or "",
         "groups": list(groups or []),
         "auth_method": auth_method or "",
@@ -132,6 +137,10 @@ def _mint_registry_token(
         "iat": now,
         "exp": now + 30,
     }
+    if scopes_resolved:
+        claims["scopes_resolved"] = True
+    else:
+        claims.pop("scopes_resolved", None)
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 
@@ -1452,6 +1461,266 @@ class TestNginxProxiedAuth:
         assert context["username"] == "oauth_user"
         assert context["groups"] == ["registry-users-lob1"]
         assert context["is_admin"] is False
+
+    # ------------------------------------------------------------------
+    # Resolved effective scopes in the signed token (local role bindings)
+    #
+    # Reproduces the S03.5 n8n catalogue leak: /validate authorizes with the
+    # union of group scopes and active local role bindings, but the registry used
+    # to re-derive scopes from token groups alone, dropping the binding. These
+    # tests pin the registry to the signed resolved set, with groups still an
+    # eligibility/audit input and default-deny preserved.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _n8n_scope_config() -> dict[str, Any]:
+        """Server rules for the restricted n8n consumer + an overlapping role."""
+        return {
+            "gateway-consumer-n8n": [
+                {
+                    "server": "mock-a",
+                    "methods": ["initialize", "tools/list", "tools/call"],
+                    "tools": ["echo"],
+                },
+                {
+                    "server": "mock-http",
+                    "methods": ["initialize", "tools/list", "tools/call"],
+                    "tools": ["http_echo"],
+                },
+                {
+                    "server": "mock-basic",
+                    "methods": ["initialize", "tools/list", "tools/call"],
+                    "tools": ["echo"],
+                },
+            ],
+            "gateway-consumer-extra": [
+                {
+                    "server": "mock-a",
+                    "methods": ["initialize", "tools/list", "tools/call"],
+                    "tools": ["add"],
+                }
+            ],
+        }
+
+    @pytest.mark.asyncio
+    async def test_resolved_binding_scopes_drive_catalogue_not_groups(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """A binding-only role reaches the registry via the resolved scopes claim.
+
+        The token's groups map to no scopes (as in the n8n case where the local
+        role, not a group mapping, is the entitlement). Deriving from groups would
+        yield an empty catalogue; the resolved claim must be used instead.
+        """
+        mock_scopes_config.update(self._n8n_scope_config())
+        token = _mint_registry_token(
+            registry_token_secret,
+            subject="n8n-workflow",
+            groups=["n8n-runtime"],  # not in group_mappings -> no group scopes
+            auth_method="entra",
+            scopes=["gateway-consumer-n8n"],
+            scopes_resolved=True,
+        )
+        context = await nginx_proxied_auth(
+            request=_proxied_request(),
+            session=None,
+            x_user="attacker",
+            x_username="attacker",
+            x_scopes="mcp-registry-admin",  # forged header, must be ignored
+            x_auth_method="keycloak",
+            x_internal_token=token,
+        )
+
+        assert context["username"] == "n8n-workflow"
+        assert context["scopes"] == ["gateway-consumer-n8n"]
+        # Groups are retained for eligibility/audit even though they map to nothing.
+        assert context["groups"] == ["n8n-runtime"]
+        assert context["accessible_servers"] == ["mock-a", "mock-basic", "mock-http"]
+        assert context["accessible_tools"] == {
+            "mock-a": {"echo"},
+            "mock-http": {"http_echo"},
+            "mock-basic": {"echo"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_group_derived_token_without_binding_marker_is_default_deny(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """No resolved marker + groups that map to nothing => deny (reproduces the
+        pre-fix behaviour for the same n8n identity: the binding is invisible)."""
+        mock_scopes_config.update(self._n8n_scope_config())
+        token = _mint_registry_token(
+            registry_token_secret,
+            subject="n8n-workflow",
+            groups=["n8n-runtime"],
+            auth_method="entra",
+            scopes=[],
+            scopes_resolved=False,
+        )
+        context = await nginx_proxied_auth(
+            request=_proxied_request(),
+            session=None,
+            x_internal_token=token,
+        )
+
+        assert context["scopes"] == []
+        assert context["accessible_servers"] == []
+        assert context["accessible_tools"] == {}
+
+    @pytest.mark.asyncio
+    async def test_overlapping_roles_union_per_server_tools(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """Multiple/overlapping bindings union their per-server tool allowlists."""
+        mock_scopes_config.update(self._n8n_scope_config())
+        token = _mint_registry_token(
+            registry_token_secret,
+            subject="n8n-workflow",
+            groups=["n8n-runtime"],
+            auth_method="entra",
+            scopes=["gateway-consumer-n8n", "gateway-consumer-extra"],
+            scopes_resolved=True,
+        )
+        context = await nginx_proxied_auth(
+            request=_proxied_request(),
+            session=None,
+            x_internal_token=token,
+        )
+
+        assert set(context["scopes"]) == {"gateway-consumer-n8n", "gateway-consumer-extra"}
+        # mock-a tools are unioned across the two roles; other servers untouched.
+        assert context["accessible_tools"]["mock-a"] == {"echo", "add"}
+        assert context["accessible_tools"]["mock-http"] == {"http_echo"}
+
+    @pytest.mark.asyncio
+    async def test_session_backed_uses_resolved_scopes_with_live_groups(
+        self,
+        registry_token_secret: str,
+        mock_signer: URLSafeTimedSerializer,
+        mock_session_store,
+        mock_scopes_config: dict[str, Any],
+    ):
+        """Session-backed caller: live groups from the session store, but scopes
+        from the signed resolved claim (which includes the binding)."""
+        mock_scopes_config.update(self._n8n_scope_config())
+        mock_session_store.next_value = {
+            "session_id": "sid-n8n",
+            "username": "n8n-workflow",
+            "auth_method": "oauth2",
+            "provider": "entra",
+            "groups": ["n8n-runtime"],
+        }
+        token = _mint_registry_token(
+            registry_token_secret,
+            subject="n8n-workflow",
+            session_id="sid-n8n",
+            groups=[],  # session tokens carry no groups; store is authoritative
+            auth_method="session_cookie",
+            scopes=["gateway-consumer-n8n"],
+            scopes_resolved=True,
+        )
+        context = await nginx_proxied_auth(
+            request=_proxied_request(),
+            session=_make_session_cookie(mock_signer),
+            x_internal_token=token,
+        )
+
+        assert context["groups"] == ["n8n-runtime"]  # live session groups
+        assert context["scopes"] == ["gateway-consumer-n8n"]  # resolved claim
+        assert context["accessible_tools"]["mock-a"] == {"echo"}
+
+    @pytest.mark.asyncio
+    async def test_admin_resolved_scopes_keep_admin_and_wildcard(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """Admin stays admin when the resolved claim carries admin+wildcard scopes."""
+        token = _mint_registry_token(
+            registry_token_secret,
+            subject="admin-user",
+            groups=["registry-admins"],
+            auth_method="keycloak",
+            scopes=[
+                "mcp-registry-admin",
+                "mcp-servers-unrestricted/read",
+                "mcp-servers-unrestricted/execute",
+            ],
+            scopes_resolved=True,
+        )
+        context = await nginx_proxied_auth(
+            request=_proxied_request(),
+            session=None,
+            x_internal_token=token,
+        )
+
+        assert context["is_admin"] is True
+        assert context["accessible_tools"].get("*") == {"*"}
+        assert "*" in context["accessible_servers"]
+
+    @pytest.mark.asyncio
+    async def test_malformed_resolved_scopes_claim_rejected(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """A marker-bearing token with a non-list scopes claim is rejected, not coerced."""
+        import time
+
+        import jwt as pyjwt
+
+        now = int(time.time())
+        claims = {
+            "iss": "mcp-auth-server",
+            "aud": "mcp-registry-ui",
+            "sub": "n8n-workflow",
+            "scopes": "gateway-consumer-n8n",  # forged/coercible shape
+            "scopes_resolved": True,
+            "session_id": "",
+            "groups": [],
+            "auth_method": "entra",
+            "client_id": "",
+            "token_use": "mcp-registry-ui",
+            "iat": now,
+            "exp": now + 30,
+        }
+        token = pyjwt.encode(claims, registry_token_secret, algorithm="HS256")
+        with pytest.raises(HTTPException) as exc:
+            await nginx_proxied_auth(
+                request=_proxied_request(),
+                session=None,
+                x_internal_token=token,
+            )
+        assert exc.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_non_boolean_resolved_marker_rejected(
+        self, registry_token_secret: str, mock_scopes_config: dict[str, Any]
+    ):
+        """The marker must be boolean true; anything else is rejected."""
+        import time
+
+        import jwt as pyjwt
+
+        now = int(time.time())
+        claims = {
+            "iss": "mcp-auth-server",
+            "aud": "mcp-registry-ui",
+            "sub": "n8n-workflow",
+            "scopes": ["gateway-consumer-n8n"],
+            "scopes_resolved": "true",  # string, not boolean
+            "session_id": "",
+            "groups": [],
+            "auth_method": "entra",
+            "client_id": "",
+            "token_use": "mcp-registry-ui",
+            "iat": now,
+            "exp": now + 30,
+        }
+        token = pyjwt.encode(claims, registry_token_secret, algorithm="HS256")
+        with pytest.raises(HTTPException) as exc:
+            await nginx_proxied_auth(
+                request=_proxied_request(),
+                session=None,
+                x_internal_token=token,
+            )
+        assert exc.value.status_code == 401
 
 
 # =============================================================================
