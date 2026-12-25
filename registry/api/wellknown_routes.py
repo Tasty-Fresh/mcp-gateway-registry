@@ -189,10 +189,15 @@ async def _auto_initialize_registry_card():
         elif settings.auth_provider == "entra":
             entra_tenant_id = os.getenv("ENTRA_TENANT_ID")
             if entra_tenant_id:
-                oauth2_issuer = f"https://login.microsoftonline.com/{entra_tenant_id}/v2.0"
-                oauth2_token_endpoint = (
-                    f"https://login.microsoftonline.com/{entra_tenant_id}/oauth2/v2.0/token"
-                )
+                # MCP discovery advertises the OAuth 2.1 profile issuer. Access
+                # tokens are still validated against the Entra v2/v1 issuers in
+                # the provider; this identifier is discovery/sign-in only.
+                profile = (
+                    os.getenv("ENTRA_OAUTH21_PROFILE", "2026-08") or "2026-08"
+                ).strip().strip("/") or "2026-08"
+                base = f"https://login.microsoftonline.com/{entra_tenant_id}/oauth21/{profile}"
+                oauth2_issuer = base
+                oauth2_token_endpoint = f"{base}/token"
         elif settings.auth_provider == "cognito":
             cognito_user_pool_id = os.getenv("COGNITO_USER_POOL_ID")
             cognito_domain = os.getenv("COGNITO_DOMAIN")

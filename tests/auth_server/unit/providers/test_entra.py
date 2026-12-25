@@ -717,16 +717,17 @@ class TestEntraAuthorizationServerMetadata:
 
         metadata = provider.authorization_server_metadata()
 
-        assert metadata["issuer"] == "https://login.microsoftonline.com/tenant-abc/v2.0"
+        assert metadata["issuer"] == "https://login.microsoftonline.com/tenant-abc/oauth21/2026-08"
         assert (
             metadata["authorization_endpoint"]
-            == "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/authorize"
+            == "https://login.microsoftonline.com/tenant-abc/oauth21/2026-08/authorize"
         )
         assert (
             metadata["token_endpoint"]
-            == "https://login.microsoftonline.com/tenant-abc/oauth2/v2.0/token"
+            == "https://login.microsoftonline.com/tenant-abc/oauth21/2026-08/token"
         )
         assert "S256" in metadata["code_challenge_methods_supported"]
+        assert metadata["authorization_response_iss_parameter_supported"] is True
 
     def test_authorization_server_issuer_returns_v2(self, monkeypatch):
         monkeypatch.delenv("ENTRA_LOGIN_BASE_URL", raising=False)
@@ -742,7 +743,7 @@ class TestEntraAuthorizationServerMetadata:
 
         assert (
             provider.authorization_server_issuer()
-            == "https://login.microsoftonline.com/tenant-abc/v2.0"
+            == "https://login.microsoftonline.com/tenant-abc/oauth21/2026-08"
         )
 
 

@@ -382,6 +382,17 @@ class EntraIdProvider(AuthProvider):
         self.issuer_v1 = f"https://sts.windows.net/{tenant_id}/"
         self.valid_issuers = [self.issuer_v2, self.issuer_v1]
 
+        # OAuth 2.1 discovery/profile issuer. This is a DISCOVERY/SIGN-IN
+        # identifier only; access tokens are still validated against v2/v1 above.
+        raw_profile = os.environ.get("ENTRA_OAUTH21_PROFILE", "2026-08")
+        self.oauth21_profile = (raw_profile or "2026-08").strip().strip("/") or "2026-08"
+        oauth21_base = f"{base_url}/oauth21/{self.oauth21_profile}"
+        self.issuer_oauth21 = oauth21_base
+        self.oauth21_auth_url = f"{oauth21_base}/authorize"
+        self.oauth21_token_url = f"{oauth21_base}/token"
+        self.oauth21_jwks_url = f"{oauth21_base}/keys"
+        self.oauth21_logout_url = f"{oauth21_base}/logout"
+
         logger.debug(f"Initialized Entra ID provider for tenant '{tenant_id}'")
 
     def accepted_audiences(
@@ -1578,12 +1589,12 @@ class EntraIdProvider(AuthProvider):
         v2 accept bare.
         """
         return {
-            "issuer": self.issuer_v2,
-            "authorization_endpoint": self.auth_url,
-            "token_endpoint": self.token_url,
+            "issuer": self.issuer_oauth21,
+            "authorization_endpoint": self.oauth21_auth_url,
+            "token_endpoint": self.oauth21_token_url,
             "userinfo_endpoint": self.userinfo_url,
-            "jwks_uri": self.jwks_url,
-            "end_session_endpoint": self.logout_url,
+            "jwks_uri": self.oauth21_jwks_url,
+            "end_session_endpoint": self.oauth21_logout_url,
             "response_types_supported": ["code", "id_token", "code id_token"],
             "grant_types_supported": [
                 "authorization_code",
@@ -1596,6 +1607,7 @@ class EntraIdProvider(AuthProvider):
                 "private_key_jwt",
             ],
             "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": True,
             "subject_types_supported": ["pairwise"],
             "id_token_signing_alg_values_supported": ["RS256"],
             "scopes_supported": ["openid", "email", "profile", "offline_access"],
@@ -1620,5 +1632,10 @@ class EntraIdProvider(AuthProvider):
                 "jwks": self.jwks_url,
                 "logout": self.logout_url,
             },
-            "issuers": {"v2": self.issuer_v2, "v1": self.issuer_v1},
+            "issuers": {
+                "v2": self.issuer_v2,
+                "v1": self.issuer_v1,
+                "oauth21": self.issuer_oauth21,
+            },
+            "oauth21_profile": self.oauth21_profile,
         }
