@@ -658,6 +658,29 @@ def _audit_identity_display(validation_result: dict) -> str:
     return AUDIT_IDENTITY_ANONYMOUS
 
 
+def _admin_group_markers() -> set[str]:
+    """Role/group markers that mean control-plane administrator.
+
+    Core role names plus operator-configured Entra group id/name; no hardcoded
+    tenant GUID. Configure with ENTRA_GROUP_ADMIN_ID / ENTRA_GROUP_ADMIN_NAME.
+    """
+    markers = {"registry-admins", "mcp-registry-admin"}
+    for env_name in ("ENTRA_GROUP_ADMIN_ID", "ENTRA_GROUP_ADMIN_NAME"):
+        value = os.getenv(env_name, "").strip()
+        if value:
+            markers.add(value)
+    extra = os.getenv("ADMIN_GROUP_MARKERS", "")
+    markers.update(part.strip() for part in extra.split(",") if part.strip())
+    return markers
+
+
+def _apply_admin_stamp(validation_result: dict, user_scopes: list[str]) -> bool:
+    """Audit/claim-only stamp after RBAC resolution; does not grant access."""
+    markers = set(user_scopes or []) | set(validation_result.get("groups") or [])
+    validation_result["is_admin"] = bool(markers & _admin_group_markers())
+    return validation_result["is_admin"]
+
+
 def _token_metadata_capture_enabled() -> bool:
     return os.getenv("TOKEN_METADATA_CAPTURE_ENABLED", "false").strip().lower() in {
         "1", "true", "yes", "on"
@@ -5343,12 +5366,7 @@ async def _validate_request(request: Request):
         # S03.4: admin audit/claim stamp after group->scope resolution. The
         # authorized decision already uses these scopes; without this the audit
         # record still says is_admin=false for registry-admins.
-        _admin_markers = set(user_scopes or []) | set(validation_result.get("groups") or [])
-        validation_result["is_admin"] = bool(
-            _admin_markers
-            & {"registry-admins", "mcp-registry-admin",
-               "2731402f-0825-40ee-87b1-37803c3b9293", "mcpGatewayAdmin"}
-        )
+        _apply_admin_stamp(validation_result, user_scopes)
 
         # A2A agent proxy requests: enforce per-agent invoke FGAC here at the
         # auth subrequest, resolving the caller's scopes to an invoke_agent
