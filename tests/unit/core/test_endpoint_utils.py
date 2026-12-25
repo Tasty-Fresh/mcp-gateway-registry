@@ -435,3 +435,8 @@ class TestRegressionPrevention:
         """Context7 URL without slash should remain unchanged."""
         result = get_endpoint_url("https://mcp.context7.com/mcp")
         assert result == "https://mcp.context7.com/mcp"
+
+
+def test_explicit_mcp_server_endpoint_is_not_suffixed():
+    from registry.core.endpoint_utils import get_endpoint_url
+    assert get_endpoint_url("http://n8n:5678/mcp-server/http", "streamable-http") == "http://n8n:5678/mcp-server/http"

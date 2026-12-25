@@ -16,15 +16,24 @@ logger = logging.getLogger(__name__)
 
 
 def _url_contains_transport_path(url: str) -> bool:
-    """Check if URL already contains a transport-specific path.
+    """Check if URL already names a transport-specific endpoint.
 
-    Args:
-        url: The URL to check.
-
-    Returns:
-        True if URL contains /mcp or /sse path segments.
+    Matches terminal /mcp or /sse, nested /mcp/..., and vendor-shaped segments
+    such as the n8n /mcp-server/http endpoint. The broader match prevents a
+    registered explicit endpoint from being silently suffixed with /mcp.
     """
-    return url.endswith("/mcp") or url.endswith("/sse") or "/mcp/" in url or "/sse/" in url
+    from urllib.parse import urlsplit
+
+    path = urlsplit(url or "").path
+    for segment in path.split("/"):
+        lowered = segment.strip().lower()
+        if not lowered:
+            continue
+        if lowered in ("mcp", "sse"):
+            return True
+        if lowered.startswith("mcp-") or lowered.startswith("sse-"):
+            return True
+    return False
 
 
 def get_endpoint_url(
