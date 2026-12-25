@@ -54,6 +54,15 @@ cp "${SCRIPT_DIR}/env/registry.env.example" "${SECRETS}/registry.env"
 cp "${SCRIPT_DIR}/env/auth-server.env.example" "${SECRETS}/auth-server.env"
 cp "${SCRIPT_DIR}/env/mcpgw.env.example" "${SECRETS}/mcpgw.env"
 
+# Egress is mandatory for the accepted backend-auth modes (OBO, per-user OAuth,
+# vaulted Basic/PAT). A deployment that omits it forwards tokenless and returns
+# upstream 401s. Fail here with an actionable message, not at first invocation.
+for env_file in registry.env auth-server.env; do
+    if ! grep -qx 'EGRESS_AUTH_ENABLED=true' "${SECRETS}/${env_file}"; then
+        fail "${env_file}: EGRESS_AUTH_ENABLED=true is required for OBO/Basic/PAT egress"
+    fi
+done
+
 if command -v docker-compose >/dev/null 2>&1; then
     COMPOSE=(docker-compose)
 elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
