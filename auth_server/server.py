@@ -658,6 +658,37 @@ def _audit_identity_display(validation_result: dict) -> str:
     return AUDIT_IDENTITY_ANONYMOUS
 
 
+def _token_metadata_capture_enabled() -> bool:
+    return os.getenv("TOKEN_METADATA_CAPTURE_ENABLED", "false").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _token_metadata_claims(validation_result: dict) -> dict:
+    """S03.4 Lab diagnostic: non-secret timestamps/capability only."""
+    if not _token_metadata_capture_enabled():
+        return {}
+    data = validation_result.get("data") or {}
+    raw_iat = data.get("iat", validation_result.get("iat"))
+    raw_exp = data.get("exp", validation_result.get("exp"))
+    iat = int(raw_iat) if isinstance(raw_iat, (int, float)) else None
+    exp = int(raw_exp) if isinstance(raw_exp, (int, float)) else None
+    xms_cc = data.get("xms_cc", validation_result.get("xms_cc"))
+    if isinstance(xms_cc, str):
+        vals = {p.strip() for p in xms_cc.split(",") if p.strip()}
+    elif isinstance(xms_cc, (list, tuple, set)):
+        vals = {str(p).strip() for p in xms_cc}
+    else:
+        vals = set()
+    return {
+        "token_iat": iat,
+        "token_exp": exp,
+        "token_lifetime_seconds": exp - iat if iat is not None and exp is not None else None,
+        "cae_capable": ("cp1" in vals) if xms_cc is not None else None,
+        "token_validated_at": datetime.now(UTC),
+    }
+
+
 def _audit_identity_claims(validation_result: dict) -> dict:
     """Durable + IdP identity claims to enrich an AUDIT identity record.
 
@@ -5309,6 +5340,16 @@ async def _validate_request(request: Request):
         else:
             user_scopes = validation_result.get("scopes", [])
 
+        # S03.4: admin audit/claim stamp after group->scope resolution. The
+        # authorized decision already uses these scopes; without this the audit
+        # record still says is_admin=false for registry-admins.
+        _admin_markers = set(user_scopes or []) | set(validation_result.get("groups") or [])
+        validation_result["is_admin"] = bool(
+            _admin_markers
+            & {"registry-admins", "mcp-registry-admin",
+               "2731402f-0825-40ee-87b1-37803c3b9293", "mcpGatewayAdmin"}
+        )
+
         # A2A agent proxy requests: enforce per-agent invoke FGAC here at the
         # auth subrequest, resolving the caller's scopes to an invoke_agent
         # action that covers this agent (see validate_a2a_agent_access).
@@ -5799,6 +5840,7 @@ async def _validate_request(request: Request):
                         # see _audit_identity_claims. Optional; None for IdPs
                         # that omit them.
                         **_audit_identity_claims(validation_result),
+                        **_token_metadata_claims(validation_result),
                     )
 
                     # Build MCP server info

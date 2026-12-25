@@ -205,6 +205,22 @@ class Identity(BaseModel):
     groups: list[str] = Field(default_factory=list, description="Groups the user belongs to")
     scopes: list[str] = Field(default_factory=list, description="OAuth scopes granted to the user")
     is_admin: bool = Field(default=False, description="Whether the user has admin privileges")
+
+    # --- S03.4 Lab-only token metadata diagnostics -------------------------
+    # Non-secret timestamps/flags from the VERIFIED token, captured only when
+    # TOKEN_METADATA_CAPTURE_ENABLED is set. Never the token, header, refresh
+    # token or full payload. Used to prove natural expiry/renewal.
+    token_iat: int | None = Field(default=None, description="OIDC `iat` epoch seconds")
+    token_exp: int | None = Field(default=None, description="OIDC `exp` epoch seconds")
+    token_lifetime_seconds: int | None = Field(
+        default=None, description="`exp - iat` seconds"
+    )
+    cae_capable: bool | None = Field(
+        default=None, description="Token advertises CAE (`xms_cc` cp1)"
+    )
+    token_validated_at: datetime | None = Field(
+        default=None, description="UTC validation time"
+    )
     credential_type: str = Field(
         description="Type of credential: session_cookie, bearer_token, none"
     )
