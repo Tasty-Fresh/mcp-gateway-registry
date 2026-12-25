@@ -596,6 +596,7 @@ async def _load_default_scopes(
         "mcp-servers-unrestricted-read.json",
         "mcp-servers-unrestricted-execute.json",
         "federation-service.json",
+        "gateway-consumer.json",
     ]
 
     loaded_count = 0
@@ -621,6 +622,11 @@ async def _load_default_scopes(
                         group_mappings.append(entra_admin_group_id)
                         scope_data["group_mappings"] = group_mappings
                         logger.info(f"  Added Entra admin group ID: {entra_admin_group_id}")
+            if scope_data["_id"] == "gateway-consumer":
+                consumer_group_id = os.getenv("CONSUMER_GROUP_ID", "").strip()
+                if consumer_group_id:
+                    scope_data["group_mappings"] = [consumer_group_id]
+                    logger.info("  Added Entra consumer group ID")
 
             # Upsert the scope document
             result = await collection.update_one(

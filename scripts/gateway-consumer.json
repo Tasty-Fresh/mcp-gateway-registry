@@ -1,0 +1,10 @@
+{
+  "_id": "gateway-consumer",
+  "group_mappings": [],
+  "server_access": [],
+  "ui_permissions": {
+    "list_servers": [],
+    "list_agents": [],
+    "get_agent": []
+  }
+}

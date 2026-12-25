@@ -225,6 +225,7 @@ logger.info(f"Auth-server logging configured. Writing to file: {_auth_log_file}"
 # borrowed ``_INTERNAL_JWT_AUDIENCE`` for user tokens too, which collapsed the
 # trust boundary between user and internal tokens (Security Finding 1). Keep
 # these two audiences distinct.
+from registry.authz.service import get_rbac_service, identity_from_claims
 from registry.auth.internal import (
     _INTERNAL_JWT_ISSUER as JWT_ISSUER,
 )
@@ -656,6 +657,50 @@ def _audit_identity_display(validation_result: dict) -> str:
         if resolved:
             return resolved
     return AUDIT_IDENTITY_ANONYMOUS
+
+
+async def resolve_roles_for_request(
+    validation_result: dict,
+    group_roles: list[str],
+) -> list[str]:
+    """Union group roles with active local bindings; no permission cache.
+
+    A disabled local user is refused. A missing local record is normal and grants
+    nothing; the group-derived roles still apply. This is the auth-server side of
+    the local RBAC overlay and runs on every human request.
+    """
+    data = validation_result.get("data") or {}
+    if not isinstance(data, dict) or not data.get("tid") or not data.get("oid"):
+        return group_roles
+    identity = identity_from_claims(data)
+    if identity is None:
+        return group_roles
+    service = get_rbac_service()
+    resolution = await service.resolve_roles(identity, group_roles)
+    if resolution.denied:
+        raise HTTPException(
+            status_code=403,
+            detail="User is disabled in the local gateway directory",
+            headers={"Connection": "close"},
+        )
+    upn = (
+        data.get("upn")
+        or data.get("preferred_username")
+        or data.get("email")
+        or validation_result.get("username", "")
+        or ""
+    )
+    display = data.get("name") or upn
+    groups = validation_result.get("groups")
+    if not isinstance(groups, list):
+        groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    await service.record_user_seen(
+        identity,
+        upn=str(upn),
+        display_name=str(display),
+        groups=[g for g in groups if isinstance(g, str)],
+    )
+    return resolution.roles
 
 
 def _admin_group_markers() -> set[str]:
@@ -5362,6 +5407,9 @@ async def _validate_request(request: Request):
             )
         else:
             user_scopes = validation_result.get("scopes", [])
+
+        # Local RBAC overlay: union group roles with active user bindings.
+        user_scopes = await resolve_roles_for_request(validation_result, user_scopes)
 
         # S03.4: admin audit/claim stamp after group->scope resolution. The
         # authorized decision already uses these scopes; without this the audit

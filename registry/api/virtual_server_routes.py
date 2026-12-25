@@ -370,6 +370,31 @@ async def get_virtual_server(
     return config
 
 
+async def _provision_virtual_reachability(
+    config: VirtualServerConfig,
+    actor: str,
+) -> None:
+    """Ensure the virtual path has an explicit reachability rule.
+
+    Grants reachability, never user access; failures leave access denied.
+    """
+    virtual_path = config.path.strip("/")
+    try:
+        result = await get_rbac_service().provision_virtual_reachability(
+            actor=actor or "",
+            virtual_path=virtual_path,
+        )
+        logger.info(
+            "Virtual reachability ensured: path=%s role=%s already_present=%s",
+            result.get("server"), result.get("role"), result.get("already_present"),
+        )
+    except Exception as exc:
+        logger.error(
+            "Virtual reachability provisioning failed for %s; access remains denied: %s",
+            virtual_path, exc,
+        )
+
+
 @router.post(
     "/virtual-servers",
     response_model=VirtualServerConfig,
@@ -407,6 +432,7 @@ async def create_virtual_server(
         logger.info(
             f"Created virtual server '{config.server_name}' at {config.path} by {created_by}"
         )
+        await _provision_virtual_reachability(config, created_by or "")
         return config
 
     except VirtualServerAlreadyExistsError as e:
@@ -468,6 +494,9 @@ async def update_virtual_server(
                 detail=f"Virtual server not found: {normalized}",
             )
 
+        await _provision_virtual_reachability(
+            config, user_context.get("username") or ""
+        )
         return config
 
     except VirtualServerNotFoundError:

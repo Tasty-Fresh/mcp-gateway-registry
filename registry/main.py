@@ -25,6 +25,8 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from registry.api.admin_rbac_routes import me_router as effective_permissions_router
+from registry.api.admin_rbac_routes import router as admin_rbac_router
 from registry.api.agent_routes import router as agent_router
 from registry.api.ans_routes import router as ans_router
 from registry.api.auth0_m2m_routes import router as auth0_m2m_router
