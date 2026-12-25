@@ -2774,7 +2774,7 @@ class NginxConfigService:
             )
             return None
         egress_mode = active.get("egress_auth_mode", "none")
-        if egress_mode not in ("none", "pat", "oauth_user", "obo_exchange"):
+        if egress_mode not in ("none", "pat", "oauth_user", "obo_exchange", "basic"):
             self._warn_virtual_once(f"Invalid egress auth mode for virtual backend {backend_path}")
             return None
 
