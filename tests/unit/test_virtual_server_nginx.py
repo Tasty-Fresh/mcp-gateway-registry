@@ -1769,3 +1769,4 @@ class TestEncodePathForLocation:
 
         encoded = NginxConfigService._encode_path_for_location("/ai.smithery-test/x_y")
         assert re.fullmatch(r"[A-Za-z0-9_.\-]+", encoded)
+
