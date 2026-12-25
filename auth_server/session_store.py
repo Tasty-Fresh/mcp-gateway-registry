@@ -19,6 +19,7 @@ Failure semantics:
       500 from a transient store failure; the client retries.
 """
 
+import asyncio
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,10 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorCollection
 from pymongo import ASCENDING, ReadPreference, WriteConcern
 
+from session_renewal import (
+    SessionRenewalPolicy,
+    build_renewed_fields,
+)
 from registry.auth.session_crypto import (
     decrypt_id_token,
     decrypt_refresh_token,
@@ -247,6 +252,104 @@ async def resolve_session(session_id: str) -> dict[str, Any] | None:
             logger.warning(f"Failed to decrypt refresh token for session: {e}")
 
     return result
+
+
+async def renew_session(
+    session_id: str,
+    provider: Any,
+    policy: SessionRenewalPolicy | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Refresh an admin session's Entra credentials within its bounds.
+
+    Storage/decision seam for sliding renewal. This function is not yet wired
+    into a per-request path; it is the isolated point a later change calls.
+
+    The absolute bound is never extended. On success the rotated refresh token
+    and any new id_token replace the stored values, and ``last_activity_at`` /
+    ``token_refreshed_at`` move forward. The access token is never stored.
+
+    Failure is non-destructive: a transient refresh error leaves the session and
+    the existing refresh token in place so the caller can retry (or prompt once
+    on ``invalid_grant``/``interaction_required``).
+
+    Args:
+        session_id: Opaque session id from the browser cookie.
+        provider: An auth provider exposing ``refresh_token(refresh_token)``.
+        policy: Renewal policy; safe defaults when omitted.
+        now: Clock override for tests.
+
+    Returns:
+        ``{"renewed": bool, "reason": str}``. ``reason`` is a stable label for
+        metrics/logging and never contains token material.
+    """
+    if not session_id:
+        return {"renewed": False, "reason": "missing_session"}
+
+    active_policy = policy or SessionRenewalPolicy()
+    current = now or datetime.now(UTC)
+
+    try:
+        collection = await _get_collection()
+        doc = await collection.find_one({"session_id": session_id})
+    except Exception as e:
+        logger.warning(f"Session renewal read failed: {e}")
+        return {"renewed": False, "reason": "store_error"}
+
+    if not doc:
+        return {"renewed": False, "reason": "not_found"}
+
+    if active_policy.is_expired(doc, current):
+        return {"renewed": False, "reason": "expired"}
+
+    if not active_policy.is_due_for_refresh(doc, current):
+        return {"renewed": False, "reason": "not_due"}
+
+    encrypted_refresh = doc.get("refresh_token_encrypted")
+    if not encrypted_refresh:
+        return {"renewed": False, "reason": "no_refresh_token"}
+
+    try:
+        refresh_token = decrypt_refresh_token(encrypted_refresh)
+    except Exception as e:
+        logger.warning(f"Failed to decrypt refresh token for renewal: {e}")
+        return {"renewed": False, "reason": "credential_error"}
+
+    try:
+        # Entra's refresh_token uses blocking `requests`; keep it off the loop.
+        token_response = await asyncio.to_thread(provider.refresh_token, refresh_token)
+    except ValueError as e:
+        message = str(e).lower()
+        reason = (
+            "interaction_required"
+            if "interaction_required" in message or "invalid_grant" in message
+            else "refresh_failed"
+        )
+        logger.warning(f"Session renewal refresh failed for stored session (reason={reason})")
+        return {"renewed": False, "reason": reason}
+    except Exception as e:
+        logger.warning(f"Session renewal refresh error: {type(e).__name__}")
+        return {"renewed": False, "reason": "refresh_error"}
+
+    try:
+        fields = build_renewed_fields(token_response, now=current)
+    except ValueError as e:
+        logger.warning(f"Session renewal produced no usable credential: {e}")
+        return {"renewed": False, "reason": "empty_refresh"}
+
+    try:
+        await collection.update_one(
+            {"session_id": session_id},
+            {"$set": fields},
+        )
+    except Exception as e:
+        logger.warning(f"Session renewal write failed: {e}")
+        return {"renewed": False, "reason": "store_error"}
+
+    logger.info("Renewed admin session credentials within the session bounds")
+    return {"renewed": True, "reason": "refreshed"}
+
+
 
 
 async def delete_session(session_id: str) -> bool:
