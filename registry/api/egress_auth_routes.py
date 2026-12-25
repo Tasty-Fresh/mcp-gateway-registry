@@ -126,6 +126,7 @@ _EGRESS_CONFIG_FIELDS: tuple[str, ...] = (
     "egress_auth_mode",
     "egress_list_tools_before_consent",
     "egress_oauth",
+    "egress_basic",
 )
 
 # pat lifetime is mandatory and bounded: no "never expires". The cap defaults to
@@ -158,6 +159,7 @@ async def _vend_basic_credential(server: dict, server_path: str, requested_upstr
     except SecretStoreError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="egress credential store temporarily unavailable") from exc
     if stored is None or not stored.access_token:
+        logger.warning("egress vend: basic credential missing for %s (stored=%s)", server_path, stored is not None)
         return EgressTokenResponse(consent_required=True, mode="basic")
     if requested_upstream not in set(stored.bound_upstreams):
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="upstream not bound to stored basic credential")
@@ -988,14 +990,6 @@ async def vend_egress_token(
     claims = verify_mcp_proxy_token(x_internal_token)
     token_upstream = claims.get("upstream_url") or ""
 
-    # Only real per-user principals may vend. The method is canonicalized the way
-    # every registry route canonicalizes it (vault_auth_method, vault_principal).
-    if vault_auth_method(claims) is None:
-        logger.info(
-            "egress vend: non-per-user auth_method %r -> consent", claims.get("auth_method")
-        )
-        return EgressTokenResponse(consent_required=True)
-
     # The proxy passes the registered backend's full path without a leading
     # slash (e.g. "peer/jira"). Preserve every segment so the vault key and
     # upstream allowlist belong to that backend, never its peer prefix.
@@ -1033,6 +1027,15 @@ async def vend_egress_token(
     requested_upstream = approved_url
     if egress_mode == "basic":
         return await _vend_basic_credential(server, server_path, requested_upstream)
+
+    # Only real per-user principals may vend vaulted per-user credentials. Basic
+    # is an operator credential and returned above; it must not be gated on a
+    # per-user auth_method.
+    if vault_auth_method(claims) is None:
+        logger.info(
+            "egress vend: non-per-user auth_method %r -> consent", claims.get("auth_method")
+        )
+        return EgressTokenResponse(consent_required=True)
     egress_oauth = server["egress_oauth"]
     # Stored tools for a pre-consent tools/list (issue #1986). Built only on the
     # two consent-miss returns below, never for a successful vend.
