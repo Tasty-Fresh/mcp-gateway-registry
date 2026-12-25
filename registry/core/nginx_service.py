@@ -3111,9 +3111,11 @@ class NginxConfigService:
                     "required_scopes": vs.required_scopes,
                     "tools": tools,
                     "tool_backend_map": tool_backend_map,
-                    # The stored tool lists stay current only with tool refresh
-                    # on, so only then may tools/list answer from this file.
-                    "serve_tools_from_mapping": settings.tool_refresh_enabled,
+                    # Never answer tools/list from the stored mapping: that path
+                    # bypasses the per-user backend tool filter and can expose
+                    # tools the caller cannot invoke. Tool refresh still updates
+                    # server tool lists; virtual catalogues are fetched live.
+                    "serve_tools_from_mapping": False,
                     "advertise_resources": has_mcp_app_tool,
                 }
                 if has_mcp_app_tool:

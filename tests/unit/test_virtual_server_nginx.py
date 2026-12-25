@@ -1560,7 +1560,7 @@ class TestMappingDiscoveryFlags:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("refresh_enabled", [True, False])
-    async def test_serve_tools_from_mapping_follows_tool_refresh(
+    async def test_serve_tools_from_mapping_never_bypasses_per_user_filter(
         self,
         mock_server_repository,
         refresh_enabled,
@@ -1576,7 +1576,9 @@ class TestMappingDiscoveryFlags:
         ):
             mapping = await _write_mappings_and_read(_make_vs_config(), tmpdir)
 
-        assert mapping["serve_tools_from_mapping"] is refresh_enabled
+        # Even with tool refresh enabled, mapping-served tools would bypass the
+        # per-user backend filter; the virtual catalogue must be fetched live.
+        assert mapping["serve_tools_from_mapping"] is False
 
     @pytest.mark.asyncio
     async def test_resources_advertised_only_for_mcp_app_tools(
