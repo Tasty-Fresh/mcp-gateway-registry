@@ -74,3 +74,15 @@ def decrypt_id_token(blob: bytes) -> str:
     """Decrypt an id_token blob produced by encrypt_id_token."""
     nonce, ct = blob[:NONCE_BYTES], blob[NONCE_BYTES:]
     return get_aesgcm().decrypt(nonce, ct, associated_data=None).decode("utf-8")
+
+def encrypt_refresh_token(token: str) -> bytes:
+    """Encrypt an Entra refresh token at rest. Returns nonce || ciphertext."""
+    nonce = secrets.token_bytes(NONCE_BYTES)
+    ct = get_aesgcm().encrypt(nonce, token.encode("utf-8"), associated_data=None)
+    return nonce + ct
+
+
+def decrypt_refresh_token(blob: bytes) -> str:
+    """Decrypt a refresh-token blob produced by encrypt_refresh_token."""
+    nonce, ct = blob[:NONCE_BYTES], blob[NONCE_BYTES:]
+    return get_aesgcm().decrypt(nonce, ct, associated_data=None).decode("utf-8")

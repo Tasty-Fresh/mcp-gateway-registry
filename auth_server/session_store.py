@@ -27,7 +27,12 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorCollection
 from pymongo import ASCENDING, ReadPreference, WriteConcern
 
-from registry.auth.session_crypto import decrypt_id_token, encrypt_id_token
+from registry.auth.session_crypto import (
+    decrypt_id_token,
+    decrypt_refresh_token,
+    encrypt_id_token,
+    encrypt_refresh_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +123,7 @@ async def create_session(
     id_token: str | None = None,
     subject: str | None = None,
     entra_graph_groups_resolved: bool = False,
+    refresh_token: str | None = None,
 ) -> str:
     """Persist a new session and return its opaque session_id.
 
@@ -172,6 +178,10 @@ async def create_session(
         document["subject"] = subject
     if id_token:
         document["id_token_encrypted"] = encrypt_id_token(id_token)
+    # Admin web-session renewal: only the refresh token is stored (encrypted);
+    # access tokens are never stored. Rotating SECRET_KEY invalidates it.
+    if refresh_token:
+        document["refresh_token_encrypted"] = encrypt_refresh_token(refresh_token)
 
     collection = await _get_collection()
     await collection.insert_one(document)
@@ -228,6 +238,13 @@ async def resolve_session(session_id: str) -> dict[str, Any] | None:
             result["id_token"] = decrypt_id_token(encrypted)
         except Exception as e:
             logger.warning(f"Failed to decrypt id_token for session: {e}")
+
+    encrypted_refresh = doc.get("refresh_token_encrypted")
+    if encrypted_refresh:
+        try:
+            result["refresh_token"] = decrypt_refresh_token(encrypted_refresh)
+        except Exception as e:
+            logger.warning(f"Failed to decrypt refresh token for session: {e}")
 
     return result
 

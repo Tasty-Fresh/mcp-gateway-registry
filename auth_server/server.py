@@ -8218,6 +8218,7 @@ async def oauth2_callback(
             id_token=token_data.get("id_token"),
             subject=mapped_user.get("subject"),
             entra_graph_groups_resolved=entra_graph_groups_resolved,
+            refresh_token=token_data.get("refresh_token"),
         )
         registry_session = signer.dumps(session_id, salt=settings.session_cookie_signing_salt)
 

@@ -81,6 +81,12 @@ class TestSessionCrypto:
         assert blob[: session_crypto.NONCE_BYTES] != b"\x00" * session_crypto.NONCE_BYTES
         assert session_crypto.decrypt_id_token(blob) == token
 
+    def test_refresh_token_round_trip_is_separate_from_id_token(self):
+        token = "entra-refresh-token"
+        blob = session_crypto.encrypt_refresh_token(token)
+        assert session_crypto.decrypt_refresh_token(blob) == token
+        assert blob != token.encode()
+
     def test_each_encrypt_produces_unique_nonce(self):
         token = "abc.def.ghi"
         a = session_crypto.encrypt_id_token(token)
@@ -171,6 +177,26 @@ class TestCreateSession:
         # Plaintext id_token must NEVER appear in the document.
         assert "id_token" not in doc
         assert b"header.payload.signature" not in doc["id_token_encrypted"]
+
+    @pytest.mark.asyncio
+    async def test_create_with_refresh_token_stores_encrypted_blob_and_resolves(self, fake_collection):
+        sid = await session_store.create_session(
+            username="bob",
+            email=None,
+            name=None,
+            groups=[],
+            provider="entra",
+            auth_method="oauth2",
+            max_age_seconds=60,
+            egress_user="sub-bob",
+            refresh_token="refresh-secret-value",
+        )
+        doc = fake_collection[sid]
+        assert isinstance(doc["refresh_token_encrypted"], bytes)
+        assert "refresh_token" not in doc
+        assert b"refresh-secret-value" not in doc["refresh_token_encrypted"]
+        resolved = await session_store.resolve_session(sid)
+        assert resolved["refresh_token"] == "refresh-secret-value"
 
     @pytest.mark.asyncio
     async def test_session_ids_are_unique_across_calls(self, fake_collection):
