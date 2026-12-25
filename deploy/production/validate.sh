@@ -63,6 +63,13 @@ for env_file in registry.env auth-server.env; do
     fi
 done
 
+# Tool refresh serves the stored virtual mapping. With per-user RBAC that path
+# bypasses the per-backend tool filter and can expose tools a user cannot invoke.
+# Keep it off until per-user filtering is applied to mapping-served tools.
+if grep -qx 'TOOL_REFRESH_ENABLED=true' "${SECRETS}/registry.env"; then
+    fail "registry.env: TOOL_REFRESH_ENABLED=true is unsupported with per-user RBAC (catalogue leak)"
+fi
+
 if command -v docker-compose >/dev/null 2>&1; then
     COMPOSE=(docker-compose)
 elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
