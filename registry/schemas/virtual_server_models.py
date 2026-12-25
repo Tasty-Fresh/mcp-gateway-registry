@@ -64,6 +64,20 @@ class ToolMapping(BaseModel):
         description="Override the tool's description in this virtual server",
     )
 
+    @property
+    def effective_name(self) -> str:
+        """Client-visible name: explicit alias, else backend-path namespace.
+
+        ``<backend path without leading "/">__<original tool>`` keeps provenance
+        and collision safety in the flat virtual catalogue. The original tool
+        name remains in ``tool_name`` and is used for backend dispatch.
+        """
+        if self.alias:
+            return self.alias
+        base_path = self.backend_server_path.strip("/").split(":", 1)[0]
+        return f"{base_path}__{self.tool_name}"
+
+
     @field_validator("backend_server_path")
     @classmethod
     def validate_backend_path(

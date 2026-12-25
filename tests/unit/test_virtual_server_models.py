@@ -578,3 +578,23 @@ class TestResolvedTool:
         )
         assert tool.name == "fetch_data"
         assert tool.original_name == "get_data"
+
+
+def test_effective_name_namespaces_backend_path():
+    from registry.schemas.virtual_server_models import ToolMapping
+    m = ToolMapping(tool_name="search", backend_server_path="/github")
+    assert m.alias is None
+    assert m.effective_name == "github__search"
+
+
+def test_effective_name_alias_wins():
+    from registry.schemas.virtual_server_models import ToolMapping
+    m = ToolMapping(tool_name="search", backend_server_path="/github", alias="gh_search")
+    assert m.effective_name == "gh_search"
+
+
+def test_effective_name_keeps_same_tool_on_two_backends_distinct():
+    from registry.schemas.virtual_server_models import ToolMapping
+    a = ToolMapping(tool_name="list", backend_server_path="/freshguard")
+    b = ToolMapping(tool_name="list", backend_server_path="/remember-that")
+    assert a.effective_name != b.effective_name

@@ -523,20 +523,20 @@ class TestGenerateVirtualBackendLocations:
             with patch("registry.core.nginx_service.VIRTUAL_MAPPINGS_DIR", Path(tmpdir)):
                 await service._write_virtual_server_mappings([vs])
             data = json.loads((Path(tmpdir) / "dev-essentials.json").read_text())
-        active = data["tool_backend_map"]["search"]["backend_location"]
-        pinned = data["tool_backend_map"]["issues"]["backend_location"]
+        active = data["tool_backend_map"]["github__search"]["backend_location"]
+        pinned = data["tool_backend_map"]["github__issues"]["backend_location"]
         assert active != pinned
         assert f"location = {active} {{" in blocks
         assert f"location = {pinned} {{" in blocks
-        assert data["tool_backend_map"]["issues"]["backend_server_path"] == "/github:v2"
-        assert data["tool_backend_map"]["issues"]["block_server_path"] == "/github"
+        assert data["tool_backend_map"]["github__issues"]["backend_server_path"] == "/github:v2"
+        assert data["tool_backend_map"]["github__issues"]["block_server_path"] == "/github"
         assert data["tools"][1]["backend_server_path"] == "/github:v2"
         assert data["tools"][1]["block_server_path"] == "/github"
         assert data["tools"][1]["original_name"] == "issues"
         assert data["tools"][1]["description"] == "Version-specific issues"
         assert data["tools"][1]["inputSchema"] == {"type": "object"}
         for key in ("backend_location", "backend_server_path", "original_name", "backend_version"):
-            assert data["tools"][1][key] == data["tool_backend_map"]["issues"][key]
+            assert data["tools"][1][key] == data["tool_backend_map"]["github__issues"][key]
         assert f"location = {pinned.replace('/_vs_backend', '/_vs_auth', 1)} {{" in blocks
 
     @pytest.mark.asyncio
@@ -598,11 +598,11 @@ class TestGenerateVirtualBackendLocations:
             data = json.loads((Path(tmpdir) / "dev-essentials.json").read_text())
 
         by_name = {tool["name"]: tool for tool in data["tools"]}
-        assert by_name["delete_note"]["annotations"] == {"destructiveHint": True}
-        assert by_name["delete_note"]["title"] == "Delete note"
-        assert by_name["delete_note"]["outputSchema"] == {"type": "object"}
+        assert by_name["notes__delete_note"]["annotations"] == {"destructiveHint": True}
+        assert by_name["notes__delete_note"]["title"] == "Delete note"
+        assert by_name["notes__delete_note"]["outputSchema"] == {"type": "object"}
         for key in ("annotations", "title", "outputSchema"):
-            assert key not in by_name["ping"]
+            assert key not in by_name["notes__ping"]
 
     @pytest.mark.asyncio
     async def test_versioned_path_without_explicit_pin_uses_selected_doc(
@@ -646,7 +646,7 @@ class TestGenerateVirtualBackendLocations:
         assert data["tools"][0]["backend_server_path"] == "/github:v2"
         assert data["tools"][0]["block_server_path"] == "/github"
         assert data["tools"][0]["description"] == "Pinned version"
-        assert data["tool_backend_map"]["issues"]["backend_location"] == (
+        assert data["tool_backend_map"]["github__issues"]["backend_location"] == (
             "/_vs_backend_github.3av2"
         )
 
@@ -1471,8 +1471,8 @@ class TestWriteVirtualServerMappings:
         with TemporaryDirectory() as tmpdir:
             written_data = await _write_mappings_and_read(vs, tmpdir)
 
-        assert "search" in written_data["tool_backend_map"]
-        assert "/_vs_backend" in written_data["tool_backend_map"]["search"]["backend_location"]
+        assert "github__search" in written_data["tool_backend_map"]
+        assert "/_vs_backend" in written_data["tool_backend_map"]["github__search"]["backend_location"]
 
     @pytest.mark.asyncio
     async def test_mapping_never_names_a_backend_without_internal_locations(

@@ -3044,7 +3044,7 @@ class NginxConfigService:
                     backend_location = self._virtual_backend_location(
                         tm.backend_server_path, tm.backend_version
                     )
-                    tool_display_name = tm.alias if tm.alias else tm.tool_name
+                    tool_display_name = tm.effective_name
                     description = tm.description_override or ""
                     input_schema: dict[str, Any] = {}
                     # title, annotations and outputSchema of the backend tool, so
@@ -3065,7 +3065,9 @@ class NginxConfigService:
                     input_schema = _ensure_mcp_compliant_schema(input_schema)
 
                     # Per-tool scopes
-                    required_scopes = scope_overrides.get(tool_display_name, [])
+                    required_scopes = scope_overrides.get(
+                        tool_display_name, scope_overrides.get(tm.tool_name, [])
+                    )
 
                     tools.append(
                         {

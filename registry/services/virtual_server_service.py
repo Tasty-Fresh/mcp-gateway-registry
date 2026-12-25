@@ -92,7 +92,12 @@ def _get_unique_backends(
 def _get_effective_tool_name(
     mapping: ToolMapping,
 ) -> str:
-    """Get the effective tool name (alias if set, otherwise original)."""
+    """Get the internal effective name (alias if set, otherwise original).
+
+    Client-visible virtual names are backend-path-namespaced when nginx builds
+    the mapping; internal resolution keeps the backend tool name so scope
+    overrides and backend dispatch stay unambiguous.
+    """
     return mapping.alias if mapping.alias else mapping.tool_name
 
 
@@ -605,7 +610,7 @@ class VirtualServerService:
         duplicates = []
 
         for mapping in tool_mappings:
-            effective_name = _get_effective_tool_name(mapping)
+            effective_name = mapping.effective_name
             if effective_name in seen_names:
                 duplicates.append(
                     f"'{effective_name}' (from {mapping.backend_server_path} "

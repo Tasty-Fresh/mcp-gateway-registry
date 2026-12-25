@@ -118,14 +118,23 @@ class TestVirtualServerServiceValidation:
         service._validate_unique_tool_names(mappings)
 
     @pytest.mark.asyncio
-    async def test_validate_unique_tool_names_duplicate_detected(self, service):
-        """Test validation fails with duplicate tool names."""
+    async def test_validate_unique_tool_names_same_backend_duplicate_detected(self, service):
+        """Same backend/tool mapping twice is still a duplicate."""
+        mappings = [
+            ToolMapping(tool_name="search", backend_server_path="/github"),
+            ToolMapping(tool_name="search", backend_server_path="/github"),
+        ]
+        with pytest.raises(VirtualServerValidationError, match="Duplicate tool names"):
+            service._validate_unique_tool_names(mappings)
+
+    @pytest.mark.asyncio
+    async def test_validate_unique_tool_names_namespaces_different_backends(self, service):
+        """The same tool on two backends is collision-safe by namespacing."""
         mappings = [
             ToolMapping(tool_name="search", backend_server_path="/github"),
             ToolMapping(tool_name="search", backend_server_path="/jira"),
         ]
-        with pytest.raises(VirtualServerValidationError, match="Duplicate tool names"):
-            service._validate_unique_tool_names(mappings)
+        service._validate_unique_tool_names(mappings)
 
     @pytest.mark.asyncio
     async def test_validate_unique_tool_names_alias_resolves_conflict(self, service):
