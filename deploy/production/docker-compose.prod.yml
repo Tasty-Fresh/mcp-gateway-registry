@@ -1,0 +1,404 @@
+# Production-shaped Docker Compose for the MCP Gateway VM (S03.3).
+#
+# This file is an artefact for local validation and owner review. It is NOT
+# applied to any host by this workstream. See README.md for the bootstrap
+# order, required secrets and the explicit "not applied" status.
+#
+# Design contract: design/PRODUCTION-TOPOLOGY.md
+#   - images are addressed by digest, never by mutable tag
+#   - MongoDB is a single-member replica set (rs0) with auth + durable keyfile
+#   - OpenBao uses file storage, never -dev, and is unsealed by a host unit
+#   - every container port is published on loopback only; native Caddy owns 443
+#   - state lives under MCP_DATA_ROOT (default /srv/data)
+#
+# Usage:
+#   export MCP_REGISTRY_IMAGE=ghcr.io/<owner>/registry@sha256:<64 hex>
+#   export MCP_AUTH_IMAGE=ghcr.io/<owner>/auth-server@sha256:<64 hex>
+#   export MCP_MCPGW_IMAGE=ghcr.io/<owner>/mcpgw@sha256:<64 hex>
+#   export MCP_MONGO_IMAGE=mongo@sha256:<64 hex>
+#   export MCP_OPENBAO_IMAGE=openbao/openbao@sha256:<64 hex>
+#   docker compose --env-file /etc/mcp-gateway/production.env \
+#     -f deploy/production/docker-compose.prod.yml config
+#
+# Secrets are rendered by Ansible to ${MCP_SECRETS_DIR} (0400 root) and are
+# never committed. Non-secret deployment values may be supplied through the
+# --env-file above; defaults below are safe for review only.
+
+name: ${COMPOSE_PROJECT_NAME:-mcp-gateway-prod}
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-default-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+networks:
+  gw:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${MCP_DOCKER_SUBNET:-172.28.0.0/24}
+          gateway: ${MCP_DOCKER_GATEWAY:-172.28.0.1}
+
+services:
+  # --- Stateful: MongoDB single-member replica set -------------------------
+  mongodb:
+    image: ${MCP_MONGO_IMAGE:?set MCP_MONGO_IMAGE to mongo@sha256:<digest>}
+    container_name: mcp-mongodb-prod
+    # The application blocks until a PRIMARY exists, so a standalone mongod is
+    # not a valid production shape. The keyfile is host-provisioned and
+    # immutable; regenerating it breaks the replica-set shared secret.
+    command:
+      - mongod
+      - --replSet
+      - rs0
+      - --bind_ip
+      - 127.0.0.1,mongodb
+      - --auth
+      - --keyFile
+      - /etc/mongodb/replica.key
+      - --wiredTigerCacheSizeGB
+      - "1"
+    env_file:
+      - ${MCP_SECRETS_DIR:-/etc/mcp-gateway}/mongodb.env
+    networks:
+      - gw
+    ports:
+      # Loopback only: Caddy is the only external listener. Host-side tools
+      # must use directConnection=true because the replica-set member host is
+      # the compose service name.
+      - "127.0.0.1:${MCP_MONGO_PORT:-27017}:27017"
+    volumes:
+      - ${MCP_DATA_ROOT:-/srv/data}/mongodb/db:/data/db
+      - ${MCP_DATA_ROOT:-/srv/data}/mongodb/config:/data/configdb
+      - ${MCP_KEYFILE_DIR:-/etc/mcp-gateway}/mongodb.keyfile:/etc/mongodb/replica.key:ro
+    healthcheck:
+      # ping is allowed before authentication, so no credential is exposed in
+      # the container's process list or healthcheck metadata.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping:1}).ok"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # The official image's entrypoint drops privileges with gosu and fixes
+      # ownership of a freshly provisioned data directory.
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+    ulimits:
+      nofile:
+        soft: 64000
+        hard: 64000
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2g
+        reservations:
+          cpus: "0.5"
+          memory: 1g
+    logging: *default-logging
+
+  # --- One-shot: replica set, indexes, scopes, least-privilege app user ----
+  # Run explicitly during bootstrap / after an upgrade:
+  #   docker compose ... --profile init run --rm mongodb-init
+  mongodb-init:
+    profiles: ["init"]
+    image: ${MCP_REGISTRY_IMAGE:?set MCP_REGISTRY_IMAGE to registry@sha256:<digest>}
+    container_name: mcp-mongodb-init-prod
+    # RUN_INIT_SCRIPTS=true makes registry-entrypoint.sh exec this command
+    # instead of starting the registry.
+    environment:
+      RUN_INIT_SCRIPTS: "true"
+      DOCUMENTDB_HOST: mongodb
+      DOCUMENTDB_PORT: "27017"
+      DOCUMENTDB_DATABASE: ${MCP_DB_NAME:-mcp_registry}
+      DOCUMENTDB_NAMESPACE: ${MCP_DB_NAMESPACE:-default}
+      DOCUMENTDB_REPLICA_SET: rs0
+      AUDIT_LOG_MONGODB_TTL_DAYS: ${AUDIT_LOG_MONGODB_TTL_DAYS:-7}
+    env_file:
+      # Root credentials only. The runtime app uses the least-privilege user
+      # in registry.env / auth-server.env, never this file.
+      - ${MCP_SECRETS_DIR:-/etc/mcp-gateway}/mongodb-init.env
+    networks:
+      - gw
+    volumes:
+      - ./mongodb/init-app-user.py:/opt/mcp/init-app-user.py:ro
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        python /app/scripts/init-mongodb-ce.py
+        python /opt/mcp/init-app-user.py
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default-logging
+
+  # --- Stateful: OpenBao file backend (never -dev) -------------------------
+  openbao:
+    image: ${MCP_OPENBAO_IMAGE:?set MCP_OPENBAO_IMAGE to openbao/openbao@sha256:<digest>}
+    container_name: mcp-openbao-prod
+    command: ["server", "-config=/openbao/bootstrap/bao.hcl"]
+    # Run as the image's openbao user so the entrypoint never needs root or
+    # setuid/chown capabilities. Pre-create the data directory as 100:1000.
+    user: "100:1000"
+    environment:
+      SKIP_CHOWN: "1"
+    networks:
+      - gw
+    ports:
+      # Loopback only: the host unseal unit and admin reach it here. The
+      # registry reaches it over the gw bridge as http://openbao:8200.
+      - "127.0.0.1:${MCP_OPENBAO_PORT:-8200}:8200"
+    volumes:
+      - ${MCP_DATA_ROOT:-/srv/data}/openbao:/openbao/data
+      # The whole bootstrap directory is read-only: bao.hcl, policy and the
+      # AppRole bootstrap script (run via `docker compose exec openbao ...`).
+      - ./openbao:/openbao/bootstrap:ro
+    healthcheck:
+      # bao status exits 0 only when initialized and unsealed, 2 when sealed.
+      # A sealed vault is intentionally unhealthy; the host unseal unit fixes it.
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512m
+        reservations:
+          cpus: "0.1"
+          memory: 128m
+    logging: *default-logging
+
+  # --- Application: registry (inner nginx + FastAPI) -----------------------
+  registry:
+    image: ${MCP_REGISTRY_IMAGE:?set MCP_REGISTRY_IMAGE to registry@sha256:<digest>}
+    container_name: mcp-registry-prod
+    env_file:
+      - ${MCP_SECRETS_DIR:-/etc/mcp-gateway}/registry.env
+    environment:
+      DEPLOYMENT_MODE: with-gateway
+      REGISTRY_MODE: full
+      INTERNAL_ONLY_DEPLOYMENT: "false"
+      STORAGE_BACKEND: mongodb-ce
+      DOCUMENTDB_HOST: mongodb
+      DOCUMENTDB_PORT: "27017"
+      DOCUMENTDB_DATABASE: ${MCP_DB_NAME:-mcp_registry}
+      DOCUMENTDB_NAMESPACE: ${MCP_DB_NAMESPACE:-default}
+      DOCUMENTDB_REPLICA_SET: rs0
+      # Application-local MongoDB CE is plaintext inside the private Compose
+      # network. Without this the entrypoint defaults to TLS and waits for a
+      # CA bundle that does not exist.
+      DOCUMENTDB_USE_TLS: "false"
+      # A single-member set has no secondary; prefer the primary explicitly.
+      DOCUMENTDB_READ_PREFERENCE: primaryPreferred
+      AUDIT_LOG_MONGODB_TTL_DAYS: ${AUDIT_LOG_MONGODB_TTL_DAYS:-7}
+      # Public identity used by PRM, Entra redirect and the tunnel destination.
+      REGISTRY_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      REGISTRY_EXTERNAL_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      AUTH_SERVER_EXTERNAL_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      AUTH_SERVER_URL: http://auth-server:8888
+      MCP_HTTPS_REQUIRED: "true"
+      # Caddy terminates TLS; the registry's inner nginx listens HTTP on 8080.
+      TRUSTED_PROXY_HOPS: "1"
+      TRUSTED_EXTERNAL_HOSTS: ${MCP_PUBLIC_HOST:-mcpgate.tastytrucks.com.au}
+      GATEWAY_ADDITIONAL_SERVER_NAMES: ${MCP_PUBLIC_HOST:-mcpgate.tastytrucks.com.au}
+      # Caddy connects to the published port. Docker presents either loopback
+      # or the deterministic compose gateway as the peer; both are trusted.
+      # Verify the audited client_ip gate before cutover and narrow if needed.
+      TRUSTED_REAL_IP_CIDRS: ${MCP_TRUSTED_REAL_IP_CIDRS:-127.0.0.1/32,172.28.0.1/32}
+      # Egress vault: AppRole, not a static token, and never the root token.
+      SECRET_STORE_BACKEND: openbao
+      OPENBAO_ADDR: http://openbao:8200
+      OPENBAO_NAMESPACE: ""
+      OPENBAO_KV_MOUNT: secret
+      OPENBAO_AUTH_METHOD: approle
+      OPENBAO_ROLE: mcp-gateway
+      EGRESS_AUTH_ENABLED: "true"
+      AUTH_PROVIDER: entra
+      ENTRA_ENABLED: "true"
+      OAUTH2_ALLOWED_REDIRECT_URIS: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}/oauth2/callback/entra
+    networks:
+      - gw
+    ports:
+      - "127.0.0.1:${MCP_REGISTRY_PORT:-8080}:8080"
+      - "127.0.0.1:${MCP_REGISTRY_HEALTH_PORT:-7860}:7860"
+    volumes:
+      # Content and logs are host state under the data root. The embedding
+      # model is pre-provisioned at install and mounted read-only.
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/servers:/app/registry/servers
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/agents:/app/registry/agents
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/models:/app/registry/models:ro
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/audit-logs:/app/logs
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/security-scans:/app/security_scans
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/logs:/var/log/containers/ai-registry
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7860/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      # service_started, not service_healthy: the vault is sealed at boot and
+      # is unsealed by a host unit. The registry may restart until then.
+      openbao:
+        condition: service_started
+      auth-server:
+        condition: service_started
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2g
+        reservations:
+          cpus: "0.5"
+          memory: 1g
+    logging: *default-logging
+
+  # --- Application: auth-server -------------------------------------------
+  auth-server:
+    image: ${MCP_AUTH_IMAGE:?set MCP_AUTH_IMAGE to auth-server@sha256:<digest>}
+    container_name: mcp-auth-server-prod
+    env_file:
+      - ${MCP_SECRETS_DIR:-/etc/mcp-gateway}/auth-server.env
+    environment:
+      REGISTRY_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      AUTH_SERVER_EXTERNAL_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      AUTH_PROVIDER: entra
+      ENTRA_ENABLED: "true"
+      MCP_HTTPS_REQUIRED: "true"
+      TRUSTED_PROXY_HOPS: "1"
+      TRUSTED_EXTERNAL_HOSTS: ${MCP_PUBLIC_HOST:-mcpgate.tastytrucks.com.au}
+      OAUTH2_ALLOWED_REDIRECT_URIS: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}/oauth2/callback/entra
+      DOCUMENTDB_HOST: mongodb
+      DOCUMENTDB_PORT: "27017"
+      DOCUMENTDB_DATABASE: ${MCP_DB_NAME:-mcp_registry}
+      DOCUMENTDB_NAMESPACE: ${MCP_DB_NAMESPACE:-default}
+      DOCUMENTDB_REPLICA_SET: rs0
+      DOCUMENTDB_USE_TLS: "false"
+      DOCUMENTDB_READ_PREFERENCE: primaryPreferred
+      # The auth-server calls the registry's internal :8091 listener for vend
+      # and service-management routes; it never touches the vault directly.
+      EGRESS_REGISTRY_INTERNAL_URL: http://registry:8091
+      EGRESS_AUTH_ENABLED: "true"
+    networks:
+      - gw
+    ports:
+      - "127.0.0.1:${MCP_AUTH_PORT:-8888}:8888"
+    volumes:
+      - ${MCP_DATA_ROOT:-/srv/data}/auth-server/logs:/app/logs
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/logs:/var/log/containers/ai-registry
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+        reservations:
+          cpus: "0.1"
+          memory: 256m
+    logging: *default-logging
+
+  # --- Application: mcpgw (backend MCP gateway) ----------------------------
+  mcpgw:
+    image: ${MCP_MCPGW_IMAGE:?set MCP_MCPGW_IMAGE to mcpgw@sha256:<digest>}
+    container_name: mcp-mcpgw-prod
+    env_file:
+      - ${MCP_SECRETS_DIR:-/etc/mcp-gateway}/mcpgw.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8003"
+      REGISTRY_BASE_URL: http://registry:8080
+      REGISTRY_EXTERNAL_URL: ${MCP_PUBLIC_URL:-https://mcpgate.tastytrucks.com.au}
+      APP_LOG_DIR: /var/log/containers/ai-registry
+      APP_LOG_FILE_FORMAT: json
+      APP_LOG_CONSOLE_FORMAT: json
+      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+      OTEL_EXPORTER_PROMETHEUS_HOST: 0.0.0.0
+      OTEL_EXPORTER_PROMETHEUS_PORT: "9464"
+      OTEL_SERVICE_NAME: mcp-mcpgw
+      SEARCH_LOG_QUERY_TEXT: "false"
+    networks:
+      - gw
+    ports:
+      - "127.0.0.1:${MCP_MCPGW_PORT:-8003}:8003"
+    volumes:
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/servers:/app/registry/servers:ro
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/models:/app/registry/models:ro
+      - ${MCP_DATA_ROOT:-/srv/data}/registry/logs:/var/log/containers/ai-registry
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8003"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      registry:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+        reservations:
+          cpus: "0.1"
+          memory: 256m
+    logging: *default-logging

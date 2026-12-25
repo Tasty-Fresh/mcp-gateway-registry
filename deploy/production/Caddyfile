@@ -1,0 +1,75 @@
+# Caddy 2.11.x site config for the MCP Gateway VM (S03.3).
+# Native Caddy on the host owns :443; containers publish loopback only.
+# Design: design/PRODUCTION-TOPOLOGY.md §4.
+#
+# Install to /etc/caddy/Caddyfile. Environment overrides (systemd
+# EnvironmentFile=/etc/mcp-gateway/caddy.env) for:
+#   MCP_BIND_IP        VM address to bind (default 127.0.0.1 for safe review)
+#   MCP_TLS_CERT       fullchain.pem from the Certimate consumer
+#   MCP_TLS_KEY        privkey.pem from the Certimate consumer
+#   MCP_REGISTRY_UPSTREAM  host:port of the registry's inner nginx
+#
+# Validate without installing:
+#   caddy adapt --config deploy/production/Caddyfile --adapter caddyfile
+{
+	admin unix//run/caddy/admin.sock
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2
+		# The inner nginx accepts 4 x 32k header buffers. Keep Caddy from
+		# rejecting requests the application would accept.
+		max_header_size 64KB
+	}
+}
+
+# Plain HTTP is only a redirect. The internal DNS record is not public; there
+# is no ACME/HTTP-01 path here (Certimate supplies the wildcard via DNS-01).
+http://mcpgate.tastytrucks.com.au {
+	bind {$MCP_BIND_IP:127.0.0.1}
+	redir https://mcpgate.tastytrucks.com.au{uri} 308
+}
+
+https://mcpgate.tastytrucks.com.au {
+	bind {$MCP_BIND_IP:127.0.0.1}
+	tls {$MCP_TLS_CERT:/etc/ssl/mcp-gateway/fullchain.pem} {$MCP_TLS_KEY:/etc/ssl/mcp-gateway/privkey.pem}
+
+	# Liveness for the host verifier and the firewall/tunnel checks. This does
+	# not depend on MongoDB or OpenBao; use the proxied /health for readiness.
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	reverse_proxy {$MCP_REGISTRY_UPSTREAM:127.0.0.1:8080} {
+		# Streaming: do not buffer streamable-HTTP/SSE responses, and do not
+		# impose an idle read timeout on long-running tool calls.
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 120s
+			read_timeout 0
+			write_timeout 0
+		}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/mcp-gateway-access.log {
+			roll_size 50MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format json
+	}
+}

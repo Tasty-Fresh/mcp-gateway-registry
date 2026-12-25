@@ -1,0 +1,33 @@
+# Host-side unseal for the MCP Gateway OpenBao container (S03.3).
+#
+# Install to /etc/systemd/system/mcp-gateway-openbao-unseal.service.
+# Adjust the compose unit name to match the unit W11/Ansible installs.
+#
+# The unseal key lives in /etc/mcp-gateway/openbao.unseal (0600 root) and in
+# the company password manager. It is never mounted into a container.
+
+[Unit]
+Description=Unseal OpenBao for the MCP Gateway
+Documentation=file:/opt/mcp-gateway/deploy/production/README.md
+After=network-online.target docker.service mcp-gateway-compose.service
+Wants=network-online.target mcp-gateway-compose.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/mcp-gateway/openbao-unseal.sh
+RemainAfterExit=no
+TimeoutStartSec=120
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/mcp-gateway
+# The script only needs outbound loopback HTTP.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
