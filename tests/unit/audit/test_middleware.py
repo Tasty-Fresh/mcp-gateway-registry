@@ -288,3 +288,33 @@ class TestBestEffortSessionIdentity:
 
         assert identity.username == "anonymous"
         assert identity.auth_method == "anonymous"
+
+
+@pytest.mark.asyncio
+async def test_registry_audit_preserves_canonical_admin_actor():
+    from registry.audit.middleware import AuditMiddleware
+    from unittest.mock import MagicMock
+
+    middleware = AuditMiddleware(MagicMock(), MagicMock())
+    request = MockRequest(cookies={})
+    request.state.user_context = {
+        "username": "JabbarB@tastyfresh.com.au",
+        "email": "JabbarB@tastyfresh.com.au",
+        "auth_method": "oauth2",
+        "provider": "entra",
+        "groups": ["2731402f-0825-40ee-87b1-37803c3b9293"],
+        "scopes": ["registry-admins"],
+        "is_admin": True,
+        "tenant_id": "d0e9ddd1-c4ca-4338-bee4-c0467781cc3b",
+        "object_id": "324fe117-4aeb-4b0a-ac63-aba9fa2fbd45",
+        "app_id": "f9c0db0a-b4b2-4e32-b8c4-f93a205c0d81",
+    }
+
+    identity = await middleware._extract_identity(request)
+
+    assert identity.is_admin is True
+    assert identity.object_id == "324fe117-4aeb-4b0a-ac63-aba9fa2fbd45"
+    assert identity.tenant_id == "d0e9ddd1-c4ca-4338-bee4-c0467781cc3b"
+    assert identity.canonical_id == "324fe117-4aeb-4b0a-ac63-aba9fa2fbd45@d0e9ddd1-c4ca-4338-bee4-c0467781cc3b"
+    assert identity.principal_name == "JabbarB@tastyfresh.com.au"
+    assert identity.app_id == "f9c0db0a-b4b2-4e32-b8c4-f93a205c0d81"

@@ -274,6 +274,17 @@ class AuditMiddleware(BaseHTTPMiddleware):
         user_context = getattr(request.state, "user_context", None)
 
         if user_context and isinstance(user_context, dict):
+            tenant_id = user_context.get("tenant_id") or user_context.get("tid")
+            object_id = user_context.get("object_id") or user_context.get("oid")
+            canonical_id = user_context.get("canonical_id")
+            if not canonical_id and tenant_id and object_id:
+                canonical_id = f"{object_id}@{tenant_id}"
+            principal_name = (
+                user_context.get("principal_name")
+                or user_context.get("email")
+                or user_context.get("preferred_username")
+                or user_context.get("username")
+            )
             return Identity(
                 # Human-readable identity for the audit record: prefer the
                 # email so an operator knows who to contact without an IdP
@@ -285,6 +296,12 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 groups=user_context.get("groups", []),
                 scopes=user_context.get("scopes", []),
                 is_admin=user_context.get("is_admin", False),
+                subject=user_context.get("subject") or user_context.get("sub"),
+                canonical_id=canonical_id,
+                principal_name=principal_name,
+                object_id=object_id,
+                tenant_id=tenant_id,
+                app_id=user_context.get("app_id") or user_context.get("client_id"),
                 credential_type=self._get_credential_type(request),
                 credential_hint=self._get_credential_hint(request),
             )
