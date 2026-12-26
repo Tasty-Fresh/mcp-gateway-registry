@@ -64,6 +64,8 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
     return Array.from(names).sort().map((n) => ({ value: n, label: n }));
   }, [rlDefinitions]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 100;
   const [view, setView] = useState<View>('list');
 
   // Create form state
@@ -96,6 +98,10 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
         (u.last_name || '').toLowerCase().includes(q)
     );
   }, [users, searchQuery]);
+
+  const pageCount = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const pagedUsers = filteredUsers.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
 
   const resetForm = useCallback(() => {
     setFormUsername('');
@@ -374,7 +380,7 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
 
       <div className="relative">
         <MagnifyingGlassIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-        <input type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
+        <input type="text" value={searchQuery} onChange={(e) => { setSearchQuery(e.target.value); setPage(0); }}
           placeholder="Search users..."
           className="input pl-10 pr-4" />
       </div>
@@ -400,7 +406,7 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
               </tr>
             </thead>
             <tbody>
-              {filteredUsers.map((u) => (
+              {pagedUsers.map((u) => (
                 <React.Fragment key={u.username}>
                   <tr className="table-row border-b border-line">
                     <td className="py-3 px-4 text-fg font-medium">{u.username}</td>
@@ -527,6 +533,18 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
               ))}
             </tbody>
           </table>
+          {filteredUsers.length > PAGE_SIZE && (
+            <div className="flex items-center justify-between px-4 py-3 text-xs text-fg-muted border-t border-line">
+              <span>
+                Showing {currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, filteredUsers.length)} of {filteredUsers.length}
+              </span>
+              <div className="flex items-center gap-2">
+                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={currentPage === 0} onClick={() => setPage(Math.max(0, currentPage - 1))}>Previous</button>
+                <span>Page {currentPage + 1} of {pageCount}</span>
+                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={currentPage >= pageCount - 1} onClick={() => setPage(Math.min(pageCount - 1, currentPage + 1))}>Next</button>
+              </div>
+            </div>
+          )}
         </div>
       </ListStateBoundary>
     </div>
