@@ -178,6 +178,24 @@ async def set_user_status(
     return _public_user(updated)
 
 
+async def _group_roles_by_group(groups: list[str]) -> dict[str, list[str]]:
+    """Return the UI contract: observed group -> role/scope names.
+
+    ``get_group_mappings_bulk`` intentionally returns only a union of roles and
+    cannot associate a role with the group that granted it. The Local RBAC UI
+    renders a group -> roles map, so resolve each observed group explicitly.
+    """
+    repo = get_scope_repository()
+    mapped: dict[str, list[str]] = {}
+    for group in groups:
+        if not group:
+            continue
+        roles = await repo.get_group_mappings(group)
+        if roles:
+            mapped[group] = roles
+    return mapped
+
+
 @router.get("/users/{tenant_id}/{object_id}/roles", summary="View role grants for a user")
 async def get_role_grants(
     tenant_id: str,
@@ -188,7 +206,7 @@ async def get_role_grants(
     identity = _identity_or_404(tenant_id, object_id)
     groups = await _observed_groups(identity)
     result = await get_rbac_service().list_role_grants(identity.tenant_id, identity.object_id)
-    result["group_roles"] = await get_scope_repository().get_group_mappings_bulk(groups)
+    result["group_roles"] = await _group_roles_by_group(groups)
     result["observed_groups"] = groups
     return result
 
