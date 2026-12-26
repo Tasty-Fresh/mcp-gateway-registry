@@ -1305,6 +1305,8 @@ def _attach_registry_ui_token(
     client_id: str,
     egress_user: str = "",
     scopes: list[str] | None = None,
+    tenant_id: str = "",
+    object_id: str = "",
 ) -> None:
     """Mint and attach the X-Internal-Token-Registry for the registry /api/ hop.
 
@@ -1344,6 +1346,8 @@ def _attach_registry_ui_token(
             client_id=client_id,
             egress_user=egress_user,
             resolved_scopes=scopes,
+            tenant_id=tenant_id,
+            object_id=object_id,
         )
     except ValueError as exc:
         logger.error(f"/validate: could not mint registry-ui token: {exc}")
@@ -6043,6 +6047,8 @@ async def _validate_request(request: Request):
             # registry consumes them as the authoritative per-user catalogue
             # context, so its listing cannot drift from the /validate result.
             scopes=user_scopes,
+            tenant_id=(validation_result.get("data") or {}).get("tid") or "",
+            object_id=(validation_result.get("data") or {}).get("oid") or "",
         )
 
         return _enforce_validate_header_budget(

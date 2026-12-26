@@ -1,6 +1,8 @@
 import logging
 from typing import Annotated, Any
 
+import jwt
+
 from fastapi import Depends, Header, HTTPException, Request, status
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -591,6 +593,8 @@ async def _derive_user_context(
     client_id: str = "",
     egress_user: str = "",
     email: str = "",
+    tenant_id: str = "",
+    object_id: str = "",
 ) -> dict[str, Any]:
     """Build the canonical user_context dict from authenticated identity inputs.
 
@@ -628,6 +632,10 @@ async def _derive_user_context(
             "provider": provider,
             "egress_user": egress_user,
             "session_id": session_id,
+            "tenant_id": tenant_id,
+            "object_id": object_id,
+            "tid": tenant_id,
+            "oid": object_id,
             "accessible_servers": [],
             "accessible_tools": {},
             "accessible_services": [],
@@ -659,6 +667,10 @@ async def _derive_user_context(
         # session_id is the opaque server-side identifier — used by template
         # callers to mint CSRF tokens via generate_csrf_token(session_id).
         "session_id": session_id,
+        "tenant_id": tenant_id,
+        "object_id": object_id,
+        "tid": tenant_id,
+        "oid": object_id,
         "accessible_servers": access.servers,
         "accessible_tools": access.tools,
         "accessible_services": get_accessible_services_for_user(ui_permissions),
@@ -681,6 +693,8 @@ async def _resolve_context_from_groups(
     egress_user: str = "",
     email: str = "",
     resolved_scopes: list[str] | None = None,
+    tenant_id: str = "",
+    object_id: str = "",
 ) -> dict[str, Any]:
     """Derive the canonical user_context from groups, server-side.
 
@@ -717,6 +731,8 @@ async def _resolve_context_from_groups(
         client_id=client_id,
         egress_user=egress_user,
         email=email,
+        tenant_id=tenant_id,
+        object_id=object_id,
     )
 
 
@@ -801,6 +817,7 @@ async def _context_from_internal_token(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required",
             )
+        session_tid, session_oid = _id_token_identity(session_data)
         return await _resolve_context_from_groups(
             username=session_data.get("username") or username,
             groups=session_data.get("groups", []),
@@ -808,6 +825,8 @@ async def _context_from_internal_token(
             provider=session_data.get("provider", "local"),
             session_id=session_id,
             client_id=claims.get("client_id") or "",
+            tenant_id=session_tid or (claims.get("tid") if isinstance(claims.get("tid"), str) else ""),
+            object_id=session_oid or (claims.get("oid") if isinstance(claims.get("oid"), str) else ""),
             # The auth_server stamps the session's vault key into the token
             # (_canonical_egress_user, which reads the session through
             # session_vault_user_id); use it as is so consent-write matches vend.
@@ -834,6 +853,29 @@ async def _context_from_internal_token(
     )
 
 
+def _id_token_identity(session_data: dict[str, Any]) -> tuple[str, str]:
+    """Return the canonical (tid, oid) from the stored, already-verified id_token.
+
+    The session store decrypts the id_token that the auth-server verified during
+    the OAuth callback. We only read the two canonical claims here; signature
+    verification is not repeated because the value is not accepted from the
+    request and the session record is server-side/encrypted.
+    """
+    raw = session_data.get("id_token") if isinstance(session_data, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return "", ""
+    try:
+        claims = jwt.decode(raw, options={"verify_signature": False, "verify_aud": False})
+    except Exception as exc:
+        logger.warning("Session id_token claim read failed: %s", type(exc).__name__)
+        return "", ""
+    if not isinstance(claims, dict):
+        return "", ""
+    tid = claims.get("tid")
+    oid = claims.get("oid")
+    return (tid.strip() if isinstance(tid, str) else "", oid.strip() if isinstance(oid, str) else "")
+
+
 async def enhanced_auth(
     request: Request,
     session: SessionCookie = None,
@@ -853,12 +895,15 @@ async def enhanced_auth(
         f"Enhanced auth debug for {username}: {len(groups)} groups, auth_method={auth_method}"
     )
 
+    session_tid, session_oid = _id_token_identity(session_data)
     user_context = await _resolve_context_from_groups(
         username=username,
         groups=groups,
         auth_method=auth_method,
         provider=session_data.get("provider", "local"),
         session_id=session_data.get("session_id"),
+        tenant_id=session_tid,
+        object_id=session_oid,
         # The vault key the auth_server stored on the session at login, read
         # through the same session_vault_user_id the auth_server's
         # _canonical_egress_user uses for this session. This path has no

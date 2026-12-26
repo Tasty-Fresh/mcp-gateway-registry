@@ -50,6 +50,8 @@ def _attach(
     session_id: str = "",
     groups: list[str] = _GROUPS,
     scopes: list[str] | None = None,
+    tenant_id: str = "",
+    object_id: str = "",
 ) -> _Resp:
     resp = _Resp()
     with patch.dict(os.environ, {"SECRET_KEY": _SECRET}, clear=False):
@@ -62,6 +64,8 @@ def _attach(
             auth_method="keycloak",
             client_id="cid",
             scopes=scopes,
+            tenant_id=tenant_id,
+            object_id=object_id,
         )
     return resp
 
@@ -170,3 +174,16 @@ def test_validate_response_within_the_header_budget_is_returned_unchanged():
     response.headers["X-Scopes"] = "s" * (40 * 1024)
 
     assert _enforce_validate_header_budget(response, "alice") is response
+
+
+def test_caller_token_carries_canonical_entra_identity_when_known():
+    """Admin UI /api/me needs tid/oid in the verified context, not only groups."""
+    resp = _attach(
+        _nginx_headers(),
+        tenant_id="d0e9ddd1-c4ca-4338-bee4-c0467781cc3b",
+        object_id="324fe117-4aeb-4b0a-ac63-aba9fa2fbd45",
+    )
+
+    claims = _claims(resp)
+    assert claims["tid"] == "d0e9ddd1-c4ca-4338-bee4-c0467781cc3b"
+    assert claims["oid"] == "324fe117-4aeb-4b0a-ac63-aba9fa2fbd45"

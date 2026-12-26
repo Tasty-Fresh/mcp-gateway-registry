@@ -399,6 +399,8 @@ def mint_registry_ui_token(
     client_id: str,
     egress_user: str = "",
     resolved_scopes: list[str] | None = None,
+    tenant_id: str = "",
+    object_id: str = "",
 ) -> str:
     """Mint the per-request registry /api/ token in /validate's 200 path.
 
@@ -444,6 +446,8 @@ def mint_registry_ui_token(
             "auth_method": auth_method or "",
             "client_id": client_id or "",
             "egress_user": egress_user or "",
+            "tid": tenant_id or "",
+            "oid": object_id or "",
             "token_use": MCP_REGISTRY_UI_TOKEN_USE,
             # Marks ``scopes`` as the resolved effective set (group scopes union
             # active local bindings), not merely the groups-derived subset.
