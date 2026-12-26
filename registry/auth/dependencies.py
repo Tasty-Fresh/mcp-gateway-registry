@@ -850,6 +850,8 @@ async def _context_from_internal_token(
         # Human-readable email for audit records when the claim carries it.
         email=claims.get("email") or "",
         resolved_scopes=resolved_scopes,
+        tenant_id=claims.get("tid") if isinstance(claims.get("tid"), str) else "",
+        object_id=claims.get("oid") if isinstance(claims.get("oid"), str) else "",
     )
 
 
