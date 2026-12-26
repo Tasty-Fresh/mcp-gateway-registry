@@ -53,6 +53,10 @@ class UserListResponse(BaseModel):
 
     users: list[UserSummary] = Field(default_factory=list)
     total: int
+    next_page_token: str | None = Field(
+        default=None,
+        description="Opaque Microsoft Graph page token for the next directory page.",
+    )
 
 
 class ServerAccessRule(BaseModel):

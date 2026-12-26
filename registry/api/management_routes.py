@@ -281,29 +281,44 @@ def _admin_safety_http(exc: AdminSafetyError) -> HTTPException:
 @router.get("/iam/users", response_model=UserListResponse)
 async def management_list_users(
     search: str | None = None,
-    limit: int = 500,
+    page_token: str | None = None,
+    limit: int = 100,
     user_context: Annotated[dict, Depends(nginx_proxied_auth)] = None,
 ):
-    """List users from the configured identity provider (admin only)."""
+    """List one bounded identity-provider directory page (admin only)."""
     _require_admin(user_context)
 
     iam = get_iam_manager()
+    next_page_token = None
 
     try:
-        raw_users = await iam.list_users(search=search, max_results=limit)
+        if hasattr(iam, "list_users_page"):
+            raw_users, next_page_token = await iam.list_users_page(
+                search=search,
+                max_results=limit,
+                page_token=page_token,
+            )
+        else:
+            raw_users = await iam.list_users(search=search, max_results=limit)
         logger.debug(f"[LIST_USERS] Retrieved {len(raw_users)} users from IAM")
     except Exception as exc:
         logger.error(f"[LIST_USERS] Exception calling list_users: {type(exc).__name__}: {exc}")
         raise _translate_iam_error(exc) from exc
 
-    # Include M2M clients from MongoDB for all providers
+    # Include local M2M clients only on the first page; they are not part of
+    # the Entra directory cursor and must not repeat on every page.
     try:
-        db = await get_documentdb_client()
-        collection = db["idp_m2m_clients"]
+        if page_token:
+            m2m_docs = []
+            db = None
+        else:
+            db = await get_documentdb_client()
+        collection = db["idp_m2m_clients"] if db is not None else None
 
-        # Query M2M clients from MongoDB
-        cursor = collection.find({})
-        m2m_docs = await cursor.to_list(length=None)
+        # Query M2M clients from MongoDB only on the first page.
+        if collection is not None:
+            cursor = collection.find({})
+            m2m_docs = await cursor.to_list(length=None)
 
         # Deduplicate: skip MongoDB entries whose client_id already appears
         # in the IdP results (e.g. Keycloak already lists M2M service accounts)
@@ -348,7 +363,11 @@ async def management_list_users(
         )
         for user in raw_users
     ]
-    return UserListResponse(users=summaries, total=len(summaries))
+    return UserListResponse(
+        users=summaries,
+        total=len(summaries),
+        next_page_token=next_page_token,
+    )
 
 
 @router.post("/iam/users/m2m")

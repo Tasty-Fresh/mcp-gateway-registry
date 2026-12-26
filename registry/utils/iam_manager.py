@@ -336,6 +336,23 @@ class EntraIAMManager:
             search=search, max_results=max_results, include_groups=include_groups
         )
 
+    async def list_users_page(
+        self,
+        search: str | None = None,
+        max_results: int = 100,
+        include_groups: bool = True,
+        page_token: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Return one bounded Entra directory page plus its opaque next token."""
+        from .entra_manager import _fetch_entra_users_page
+
+        return await _fetch_entra_users_page(
+            search=search,
+            max_results=max_results,
+            include_groups=include_groups,
+            page_token=page_token,
+        )
+
     async def create_human_user(
         self,
         username: str,

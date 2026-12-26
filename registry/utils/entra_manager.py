@@ -7,12 +7,14 @@ operations, and integrates with the registry.
 """
 
 import asyncio
+import base64
 import logging
 import os
 import re
 import secrets
 import string
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -372,47 +374,79 @@ async def _add_service_principal_to_group(
 # ==================== USER MANAGEMENT ====================
 
 
-async def list_entra_users(
-    search: str | None = None, max_results: int = 500, include_groups: bool = True
-) -> list[dict[str, Any]]:
-    """
-    List users in Entra ID tenant.
-
-    Args:
-        search: Optional search filter (filters on displayName, userPrincipalName)
-        max_results: Maximum number of results to return
-        include_groups: Whether to include group memberships (slower)
-
-    Returns:
-        List of user dictionaries with id, username, email, etc.
-    """
+async def _fetch_entra_users_page(
+    search: str | None = None,
+    max_results: int = 100,
+    include_groups: bool = True,
+    page_token: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch one bounded Graph /users page and return its opaque next token."""
     admin_token = await _get_entra_admin_token()
+    page_size = max(1, min(int(max_results), 500))
+
+    next_url: str | None = None
+    if page_token:
+        try:
+            decoded = base64.urlsafe_b64decode(page_token.encode("ascii")).decode("utf-8")
+            parsed = urlsplit(decoded)
+            if (
+                parsed.scheme != "https"
+                or parsed.netloc != "graph.microsoft.com"
+                or not parsed.path.startswith("/v1.0/users")
+            ):
+                raise ValueError("page token is not a Graph users URL")
+            next_url = decoded
+        except Exception as exc:
+            raise ValueError("invalid directory page token") from exc
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # Build query parameters
-        params: dict[str, Any] = {
-            "$top": max_results,
-            "$select": "id,displayName,userPrincipalName,mail,givenName,surname",
-        }
+        response = None
+        for attempt in range(3):
+            if next_url:
+                response = await client.get(next_url, headers=_auth_headers(admin_token))
+            else:
+                params: dict[str, Any] = {
+                    "$top": page_size,
+                    "$select": "id,displayName,userPrincipalName,mail,givenName,surname",
+                }
+                if search:
+                    # Graph OData string literals escape single quotes by doubling.
+                    needle = search.replace("'", "''")
+                    params["$filter"] = (
+                        f"startswith(displayName,'{needle}') or "
+                        f"startswith(userPrincipalName,'{needle}')"
+                    )
+                response = await client.get(
+                    f"{GRAPH_BASE_URL}/users", headers=_auth_headers(admin_token), params=params
+                )
 
-        if search:
-            # Graph API filter syntax
-            params["$filter"] = (
-                f"startswith(displayName,'{search}') or startswith(userPrincipalName,'{search}')"
-            )
-
-        response = await client.get(
-            f"{GRAPH_BASE_URL}/users", headers=_auth_headers(admin_token), params=params
-        )
-        response.raise_for_status()
+            if response.status_code == 429 or response.status_code >= 500:
+                retry_after = response.headers.get("Retry-After", "1")
+                try:
+                    delay = max(1.0, min(float(retry_after), 10.0))
+                except ValueError:
+                    delay = 1.0
+                if attempt < 2:
+                    logger.warning(
+                        "Microsoft Graph directory request throttled/unavailable; retrying in %.1fs",
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+            response.raise_for_status()
+            break
 
         data = response.json()
         users = data.get("value", [])
+        next_link = data.get("@odata.nextLink")
+        next_token = (
+            base64.urlsafe_b64encode(next_link.encode("utf-8")).decode("ascii")
+            if isinstance(next_link, str) and next_link
+            else None
+        )
 
-        # Transform to match Keycloak format. Group membership is a separate
-        # Graph request per user; fetch it with bounded concurrency so a normal
-        # 500-user page does not become a sequential 30s request and time out at
-        # the ingress. One failed membership lookup must not fail the page.
+        # Group membership is a separate Graph request per user; bounded
+        # concurrency keeps a page responsive without an unbounded directory scan.
         semaphore = asyncio.Semaphore(10)
 
         async def fetch_groups(user_id: str) -> list[str]:
@@ -428,7 +462,7 @@ async def list_entra_users(
                     )
                     return []
 
-        group_lists = await asyncio.gather(*(fetch_groups(user.get("id", "")) for user in users))
+        group_lists = await asyncio.gather(*(fetch_groups(u.get("id", "")) for u in users))
         result = []
         for user, groups in zip(users, group_lists, strict=False):
             result.append(
@@ -444,7 +478,20 @@ async def list_entra_users(
                     "groups": groups,
                 }
             )
-        return result
+        return result, next_token
+
+
+async def list_entra_users(
+    search: str | None = None, max_results: int = 500, include_groups: bool = True
+) -> list[dict[str, Any]]:
+    """Compatibility wrapper returning the first bounded directory page."""
+    users, _ = await _fetch_entra_users_page(
+        search=search,
+        max_results=max_results,
+        include_groups=include_groups,
+        page_token=None,
+    )
+    return users
 
 
 async def create_entra_human_user(

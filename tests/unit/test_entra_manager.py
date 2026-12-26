@@ -27,6 +27,7 @@ from registry.utils.entra_manager import (
     delete_entra_group,
     list_entra_groups,
     list_entra_users,
+    _fetch_entra_users_page,
 )
 
 logger = logging.getLogger(__name__)
@@ -1177,3 +1178,100 @@ class TestPrefixValidation:
 
         invalid_prefix = "mcp-') or (1 eq 1) or startswith(displayName,'"
         assert not re.match(r"^[a-zA-Z0-9\-_ ]+$", invalid_prefix)
+
+
+# =============================================================================
+# TEST: Graph @odata.nextLink pagination
+# =============================================================================
+
+
+@pytest.mark.unit
+class TestEntraUserPagination:
+    @pytest.mark.asyncio
+    async def test_next_link_is_exposed_and_used_for_next_page(self, entra_env_vars):
+        token_resp = MagicMock()
+        token_resp.status_code = 200
+        token_resp.raise_for_status.return_value = None
+        token_resp.json.return_value = {"access_token": "graph-token"}
+
+        page1 = MagicMock()
+        page1.status_code = 200
+        page1.headers = {}
+        page1.raise_for_status.return_value = None
+        page1.json.return_value = {
+            "value": [
+                {
+                    "id": "u1",
+                    "displayName": "One",
+                    "userPrincipalName": "one@example.com",
+                    "mail": "one@example.com",
+                    "givenName": "One",
+                    "surname": "User",
+                },
+                {
+                    "id": "u2",
+                    "displayName": "Two",
+                    "userPrincipalName": "two@example.com",
+                    "mail": "two@example.com",
+                    "givenName": "Two",
+                    "surname": "User",
+                },
+            ],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?$skiptoken=next-page",
+        }
+
+        page2 = MagicMock()
+        page2.status_code = 200
+        page2.headers = {}
+        page2.raise_for_status.return_value = None
+        page2.json.return_value = {
+            "value": [
+                {
+                    "id": "u3",
+                    "displayName": "Three",
+                    "userPrincipalName": "three@example.com",
+                    "mail": None,
+                    "givenName": "Three",
+                    "surname": "User",
+                }
+            ]
+        }
+
+        client = AsyncMock()
+        client.post.return_value = token_resp
+        client.get.side_effect = [page1, page2]
+        client.__aenter__.return_value = client
+        client.__aexit__.return_value = None
+
+        with patch("registry.utils.entra_manager.httpx.AsyncClient", return_value=client):
+            users1, next_token = await _fetch_entra_users_page(
+                max_results=2, include_groups=False
+            )
+            assert len(users1) == 2
+            assert next_token
+            users2, next_token2 = await _fetch_entra_users_page(
+                max_results=2, include_groups=False, page_token=next_token
+            )
+
+        assert [u["id"] for u in users2] == ["u3"]
+        assert next_token2 is None
+        second_call = client.get.call_args_list[1]
+        assert second_call.args[0] == "https://graph.microsoft.com/v1.0/users?$skiptoken=next-page"
+
+    @pytest.mark.asyncio
+    async def test_foreign_page_token_is_rejected(self, entra_env_vars):
+        token_resp = MagicMock()
+        token_resp.status_code = 200
+        token_resp.raise_for_status.return_value = None
+        token_resp.json.return_value = {"access_token": "graph-token"}
+
+        client = AsyncMock()
+        client.post.return_value = token_resp
+        client.__aenter__.return_value = client
+        client.__aexit__.return_value = None
+
+        import base64
+        bad = base64.urlsafe_b64encode(b"https://evil.example/users").decode()
+        with patch("registry.utils.entra_manager.httpx.AsyncClient", return_value=client):
+            with pytest.raises(ValueError, match="invalid directory page token"):
+                await _fetch_entra_users_page(include_groups=False, page_token=bad)

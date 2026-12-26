@@ -122,18 +122,31 @@ export async function updateGroup(
 
 // ─── Hook: useIAMUsers ──────────────────────────────────────────
 
-export function useIAMUsers(search?: string) {
-  const { data, isLoading, error, refetch } = useIAMResource<IAMUser>(
-    async () => {
-      const params: Record<string, string | number> = { limit: 500 };
+export function useIAMUsers(search?: string, pageToken?: string | null) {
+  const [users, setUsers] = useState<IAMUser[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refetch = useCallback(async () => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const params: Record<string, string | number> = { limit: 100 };
       if (search) params.search = search;
+      if (pageToken) params.page_token = pageToken;
       const res = await axios.get('/api/management/iam/users', { params });
-      return res.data.users || res.data || [];
-    },
-    'Failed to load users',
-    search ?? '',
-  );
-  return { users: data, isLoading, error, refetch };
+      setUsers(res.data.users || []);
+      setNextPageToken(res.data.next_page_token || null);
+    } catch (err: any) {
+      setError(err.response?.data?.detail || 'Failed to load users');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [search, pageToken]);
+
+  useEffect(() => { refetch(); }, [refetch]);
+  return { users, nextPageToken, isLoading, error, refetch };
 }
 
 export async function createHumanUser(payload: CreateHumanUserPayload): Promise<any> {

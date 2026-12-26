@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import {
   PlusIcon,
   MagnifyingGlassIcon,
@@ -43,7 +43,12 @@ interface FormErrors {
 const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
   const { user: currentUser } = useAuth();
   const isAdmin = currentUser?.is_admin ?? false;
-  const { users, isLoading, error, refetch } = useIAMUsers();
+  const [searchInput, setSearchInput] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [pageTokens, setPageTokens] = useState<(string | null)[]>([null]);
+  const [pageIndex, setPageIndex] = useState(0);
+  const pageToken = pageTokens[pageIndex] ?? null;
+  const { users, nextPageToken, isLoading, error, refetch } = useIAMUsers(searchQuery, pageToken);
   const { groups } = useIAMGroups();
   // Rate-limit definitions + memberships fetched ONCE here and passed to each
   // row's editor (avoids N x 2 GETs on a large user list).
@@ -63,9 +68,6 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
     }
     return Array.from(names).sort().map((n) => ({ value: n, label: n }));
   }, [rlDefinitions]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [page, setPage] = useState(0);
-  const PAGE_SIZE = 100;
   const [view, setView] = useState<View>('list');
 
   // Create form state
@@ -87,21 +89,24 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
   const [editGroups, setEditGroups] = useState<Set<string>>(new Set());
   const [isSavingGroups, setIsSavingGroups] = useState(false);
 
-  const filteredUsers = useMemo(() => {
-    if (!searchQuery) return users;
-    const q = searchQuery.toLowerCase();
-    return users.filter(
-      (u) =>
-        u.username.toLowerCase().includes(q) ||
-        (u.email || '').toLowerCase().includes(q) ||
-        (u.first_name || '').toLowerCase().includes(q) ||
-        (u.last_name || '').toLowerCase().includes(q)
-    );
-  }, [users, searchQuery]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearchQuery(searchInput);
+      setPageTokens([null]);
+      setPageIndex(0);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
-  const pageCount = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE));
-  const currentPage = Math.min(page, pageCount - 1);
-  const pagedUsers = filteredUsers.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
+  const goNextPage = () => {
+    if (!nextPageToken) return;
+    setPageTokens((prev) => {
+      const next = [...prev];
+      next[pageIndex + 1] = nextPageToken;
+      return next;
+    });
+    setPageIndex((index) => index + 1);
+  };
 
   const resetForm = useCallback(() => {
     setFormUsername('');
@@ -380,7 +385,7 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
 
       <div className="relative">
         <MagnifyingGlassIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-        <input type="text" value={searchQuery} onChange={(e) => { setSearchQuery(e.target.value); setPage(0); }}
+        <input type="text" value={searchInput} onChange={(e) => setSearchInput(e.target.value)}
           placeholder="Search users..."
           className="input pl-10 pr-4" />
       </div>
@@ -388,7 +393,7 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
       <ListStateBoundary
         isLoading={isLoading}
         error={error}
-        isEmpty={filteredUsers.length === 0}
+        isEmpty={users.length === 0}
         emptyMessage={
           searchQuery ? 'No users match your search.' : 'No users yet. Create your first user.'
         }
@@ -406,7 +411,7 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
               </tr>
             </thead>
             <tbody>
-              {pagedUsers.map((u) => (
+              {users.map((u) => (
                 <React.Fragment key={u.username}>
                   <tr className="table-row border-b border-line">
                     <td className="py-3 px-4 text-fg font-medium">{u.username}</td>
@@ -533,15 +538,12 @@ const IAMUsers: React.FC<IAMUsersProps> = ({ onShowToast }) => {
               ))}
             </tbody>
           </table>
-          {filteredUsers.length > PAGE_SIZE && (
+          {(pageIndex > 0 || nextPageToken) && (
             <div className="flex items-center justify-between px-4 py-3 text-xs text-fg-muted border-t border-line">
-              <span>
-                Showing {currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, filteredUsers.length)} of {filteredUsers.length}
-              </span>
+              <span>Page {pageIndex + 1}</span>
               <div className="flex items-center gap-2">
-                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={currentPage === 0} onClick={() => setPage(Math.max(0, currentPage - 1))}>Previous</button>
-                <span>Page {currentPage + 1} of {pageCount}</span>
-                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={currentPage >= pageCount - 1} onClick={() => setPage(Math.min(pageCount - 1, currentPage + 1))}>Next</button>
+                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={pageIndex === 0} onClick={() => setPageIndex((index) => Math.max(0, index - 1))}>Previous</button>
+                <button type="button" className="btn-secondary px-3 py-1 text-xs" disabled={!nextPageToken} onClick={goNextPage}>Next</button>
               </div>
             </div>
           )}
