@@ -409,27 +409,41 @@ async def list_entra_users(
         data = response.json()
         users = data.get("value", [])
 
-        # Transform to match Keycloak format
+        # Transform to match Keycloak format. Group membership is a separate
+        # Graph request per user; fetch it with bounded concurrency so a normal
+        # 500-user page does not become a sequential 30s request and time out at
+        # the ingress. One failed membership lookup must not fail the page.
+        semaphore = asyncio.Semaphore(10)
+
+        async def fetch_groups(user_id: str) -> list[str]:
+            if not include_groups or not user_id:
+                return []
+            async with semaphore:
+                try:
+                    return await _get_user_groups(client, admin_token, user_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not fetch groups for a directory user: %s",
+                        type(exc).__name__,
+                    )
+                    return []
+
+        group_lists = await asyncio.gather(*(fetch_groups(user.get("id", "")) for user in users))
         result = []
-        for user in users:
-            user_entry = {
-                "id": user.get("id", ""),
-                "username": user.get("userPrincipalName", ""),
-                "email": user.get("mail"),
-                "firstName": user.get("givenName"),
-                "lastName": user.get("surname"),
-                # User.ReadBasic.All does not expose accountEnabled. Do not
-                # infer directory lifecycle state from listing membership.
-                "enabled": None,
-                "groups": [],
-            }
-
-            # Optionally fetch group memberships
-            if include_groups:
-                user_entry["groups"] = await _get_user_groups(client, admin_token, user["id"])
-
-            result.append(user_entry)
-
+        for user, groups in zip(users, group_lists, strict=False):
+            result.append(
+                {
+                    "id": user.get("id", ""),
+                    "username": user.get("userPrincipalName", ""),
+                    "email": user.get("mail"),
+                    "firstName": user.get("givenName"),
+                    "lastName": user.get("surname"),
+                    # User.ReadBasic.All does not expose accountEnabled. Do not
+                    # infer directory lifecycle state from listing membership.
+                    "enabled": None,
+                    "groups": groups,
+                }
+            )
         return result
 
 
