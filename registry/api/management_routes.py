@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+
+import httpx
 import os
 import re
 from typing import Annotated
@@ -56,6 +58,27 @@ def _translate_iam_error(exc: Exception) -> HTTPException:
     # error strings can carry internal URLs, config, and stack context. Return a
     # generic, category-appropriate message instead of the raw exception text.
     lowered = str(exc).lower()
+
+    # A Graph directory authorization failure is an operator-actionable
+    # configuration state, not an unexplained gateway fault. Keep the response
+    # generic about tokens/URLs but name the missing application contract.
+    if isinstance(exc, httpx.HTTPStatusError):
+        request_url = str(exc.request.url)
+        if "graph.microsoft.com" in request_url and exc.response.status_code in (401, 403):
+            logger.error(
+                "[IAM] Microsoft Graph directory enumeration denied: status=%s url=%s",
+                exc.response.status_code,
+                request_url.split("?")[0],
+            )
+            return HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Directory enumeration is unavailable: the gateway's Microsoft Graph "
+                    "application token lacks User.ReadBasic.All (application). "
+                    "Grant that least-privilege permission and admin consent, then retry."
+                ),
+            )
+
     status_code = status.HTTP_502_BAD_GATEWAY
     detail = "IAM provider error"
 
@@ -320,7 +343,7 @@ async def management_list_users(
             email=user.get("email"),
             firstName=user.get("firstName"),
             lastName=user.get("lastName"),
-            enabled=user.get("enabled", True),
+            enabled=user.get("enabled"),
             groups=user.get("groups", []),
         )
         for user in raw_users

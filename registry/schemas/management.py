@@ -41,7 +41,10 @@ class UserSummary(BaseModel):
     email: str | None = None
     firstName: str | None = None
     lastName: str | None = None
-    enabled: bool = True
+    enabled: bool | None = Field(
+        default=None,
+        description="Directory account status when the provider exposes it; null when unknown (e.g. User.ReadBasic.All).",
+    )
     groups: list[str] = Field(default_factory=list)
 
 

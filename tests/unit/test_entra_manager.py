@@ -448,16 +448,23 @@ class TestListEntraUsers:
 
         # Assert
         assert len(result) == 2
+        users_call = mock_client.get.call_args_list[0]
+        assert "accountEnabled" not in users_call.kwargs["params"]["$select"]
+        assert users_call.kwargs["params"]["$select"] == (
+            "id,displayName,userPrincipalName,mail,givenName,surname"
+        )
         assert result[0]["id"] == "user-id-123"
         assert result[0]["username"] == "john.doe@example.com"
         assert result[0]["email"] == "john.doe@example.com"
         assert result[0]["firstName"] == "John"
         assert result[0]["lastName"] == "Doe"
-        assert result[0]["enabled"] is True
+        # User.ReadBasic.All does not return accountEnabled; listing presence
+        # must not be treated as an enabled-account assertion.
+        assert result[0]["enabled"] is None
 
         assert result[1]["id"] == "user-id-456"
         assert result[1]["username"] == "jane.smith@example.com"
-        assert result[1]["enabled"] is False
+        assert result[1]["enabled"] is None
 
     @pytest.mark.asyncio
     async def test_list_users_without_groups(
@@ -544,7 +551,7 @@ class TestListEntraUsers:
         assert user["email"] == "test.mail@example.com"
         assert user["firstName"] == "Test"
         assert user["lastName"] == "User"
-        assert user["enabled"] is True
+        assert user["enabled"] is None
         assert "groups" in user
 
 

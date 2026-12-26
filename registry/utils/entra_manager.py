@@ -392,7 +392,7 @@ async def list_entra_users(
         # Build query parameters
         params: dict[str, Any] = {
             "$top": max_results,
-            "$select": "id,displayName,userPrincipalName,mail,givenName,surname,accountEnabled",
+            "$select": "id,displayName,userPrincipalName,mail,givenName,surname",
         }
 
         if search:
@@ -418,7 +418,9 @@ async def list_entra_users(
                 "email": user.get("mail"),
                 "firstName": user.get("givenName"),
                 "lastName": user.get("surname"),
-                "enabled": user.get("accountEnabled", True),
+                # User.ReadBasic.All does not expose accountEnabled. Do not
+                # infer directory lifecycle state from listing membership.
+                "enabled": None,
                 "groups": [],
             }
 
