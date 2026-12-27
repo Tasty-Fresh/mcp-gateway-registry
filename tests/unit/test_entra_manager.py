@@ -21,13 +21,13 @@ import pytest
 from registry.utils.entra_manager import (
     EntraAdminError,
     _build_prefix_odata_filter,
+    _fetch_entra_users_page,
     _generate_temp_password,
     _is_guid,
     create_entra_group,
     delete_entra_group,
     list_entra_groups,
     list_entra_users,
-    _fetch_entra_users_page,
 )
 
 logger = logging.getLogger(__name__)
@@ -466,6 +466,48 @@ class TestListEntraUsers:
         assert result[1]["id"] == "user-id-456"
         assert result[1]["username"] == "jane.smith@example.com"
         assert result[1]["enabled"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_users_isolates_single_group_lookup_failure(
+        self,
+        entra_env_vars,
+        mock_token_response: dict[str, Any],
+        mock_users_response: dict[str, Any],
+    ):
+        """One failed group lookup degrades that user only; the page still returns."""
+        # Arrange
+        mock_token_resp = MagicMock()
+        mock_token_resp.status_code = 200
+        mock_token_resp.raise_for_status.return_value = None
+        mock_token_resp.json.return_value = mock_token_response
+
+        mock_users_resp = MagicMock()
+        mock_users_resp.status_code = 200
+        mock_users_resp.raise_for_status.return_value = None
+        mock_users_resp.json.return_value = mock_users_response
+
+        mock_client = AsyncMock()
+        mock_client.post.return_value = mock_token_resp
+        mock_client.get.return_value = mock_users_resp
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+
+        async def fake_get_user_groups(client, token, user_id):
+            if user_id == "user-id-456":
+                raise RuntimeError("simulated Graph failure for one user")
+            return ["group-a"]
+
+        # Act
+        with (
+            patch("registry.utils.entra_manager.httpx.AsyncClient", return_value=mock_client),
+            patch("registry.utils.entra_manager._get_user_groups", new=fake_get_user_groups),
+        ):
+            result = await list_entra_users(include_groups=True)
+
+        # Assert: every directory user is still present, exactly one is degraded.
+        assert [u["id"] for u in result] == ["user-id-123", "user-id-456"]
+        assert result[0]["groups"] == ["group-a"]
+        assert result[1]["groups"] == []
 
     @pytest.mark.asyncio
     async def test_list_users_without_groups(
@@ -1244,9 +1286,7 @@ class TestEntraUserPagination:
         client.__aexit__.return_value = None
 
         with patch("registry.utils.entra_manager.httpx.AsyncClient", return_value=client):
-            users1, next_token = await _fetch_entra_users_page(
-                max_results=2, include_groups=False
-            )
+            users1, next_token = await _fetch_entra_users_page(max_results=2, include_groups=False)
             assert len(users1) == 2
             assert next_token
             users2, next_token2 = await _fetch_entra_users_page(
@@ -1271,6 +1311,7 @@ class TestEntraUserPagination:
         client.__aexit__.return_value = None
 
         import base64
+
         bad = base64.urlsafe_b64encode(b"https://evil.example/users").decode()
         with patch("registry.utils.entra_manager.httpx.AsyncClient", return_value=client):
             with pytest.raises(ValueError, match="invalid directory page token"):

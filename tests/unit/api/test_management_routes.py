@@ -117,6 +117,11 @@ def mock_iam_manager():
     """Create a mock IAM manager for testing."""
     mock = MagicMock()
     mock.list_users = AsyncMock(return_value=[])
+    # The paginated users route prefers list_users_page when the provider
+    # exposes it (Entra). A bare MagicMock auto-creates a non-awaitable
+    # attribute, which the handler then awaits and turns into a 502, so the
+    # fixture must provide a real AsyncMock returning (users, next_token).
+    mock.list_users_page = AsyncMock(return_value=([], None))
     mock.list_groups = AsyncMock(return_value=[])
     mock.create_group = AsyncMock(
         return_value={
@@ -215,26 +220,29 @@ class TestManagementListUsers:
         """Test successful listing of users."""
         # Arrange
         client, mock_iam = test_client_admin
-        mock_iam.list_users.return_value = [
-            {
-                "id": "user-1",
-                "username": "user1",
-                "email": "user1@example.com",
-                "firstName": "User",
-                "lastName": "One",
-                "enabled": True,
-                "groups": ["group-a"],
-            },
-            {
-                "id": "user-2",
-                "username": "user2",
-                "email": "user2@example.com",
-                "firstName": "User",
-                "lastName": "Two",
-                "enabled": False,
-                "groups": [],
-            },
-        ]
+        mock_iam.list_users_page.return_value = (
+            [
+                {
+                    "id": "user-1",
+                    "username": "user1",
+                    "email": "user1@example.com",
+                    "firstName": "User",
+                    "lastName": "One",
+                    "enabled": True,
+                    "groups": ["group-a"],
+                },
+                {
+                    "id": "user-2",
+                    "username": "user2",
+                    "email": "user2@example.com",
+                    "firstName": "User",
+                    "lastName": "Two",
+                    "enabled": False,
+                    "groups": [],
+                },
+            ],
+            None,
+        )
 
         # Act
         response = client.get("/api/management/iam/users")
@@ -248,23 +256,29 @@ class TestManagementListUsers:
         assert len(data["users"]) == 2
         assert data["users"][0]["username"] == "user1"
         assert data["users"][1]["username"] == "user2"
-        mock_iam.list_users.assert_called_once_with(search=None, max_results=500)
+        assert data["next_page_token"] is None
+        mock_iam.list_users_page.assert_called_once_with(
+            search=None, max_results=100, page_token=None
+        )
 
     def test_list_users_with_search(self, test_client_admin):
         """Test listing users with search parameter."""
         # Arrange
         client, mock_iam = test_client_admin
-        mock_iam.list_users.return_value = [
-            {
-                "id": "user-1",
-                "username": "john",
-                "email": "john@example.com",
-                "firstName": "John",
-                "lastName": "Doe",
-                "enabled": True,
-                "groups": [],
-            },
-        ]
+        mock_iam.list_users_page.return_value = (
+            [
+                {
+                    "id": "user-1",
+                    "username": "john",
+                    "email": "john@example.com",
+                    "firstName": "John",
+                    "lastName": "Doe",
+                    "enabled": True,
+                    "groups": [],
+                },
+            ],
+            None,
+        )
 
         # Act
         response = client.get("/api/management/iam/users?search=john&limit=100")
@@ -273,7 +287,46 @@ class TestManagementListUsers:
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 1
-        mock_iam.list_users.assert_called_once_with(search="john", max_results=100)
+        mock_iam.list_users_page.assert_called_once_with(
+            search="john", max_results=100, page_token=None
+        )
+
+    def test_list_users_passes_page_token_and_returns_next_token(self, test_client_admin):
+        """A continuation page forwards the opaque token and skips local M2M.
+
+        Local M2M clients are not part of the Entra directory cursor, so the
+        handler must not query MongoDB when it is following a page token.
+        """
+        client, mock_iam = test_client_admin
+        mock_iam.list_users_page.return_value = (
+            [
+                {
+                    "id": "user-3",
+                    "username": "user3",
+                    "email": "user3@example.com",
+                    "firstName": "User",
+                    "lastName": "Three",
+                    "enabled": None,
+                    "groups": [],
+                },
+            ],
+            "next-token",
+        )
+
+        with patch(
+            "registry.api.management_routes.get_documentdb_client",
+            new=AsyncMock(),
+        ) as mock_db:
+            response = client.get("/api/management/iam/users?page_token=abc&limit=100")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert data["next_page_token"] == "next-token"
+        mock_iam.list_users_page.assert_called_once_with(
+            search=None, max_results=100, page_token="abc"
+        )
+        mock_db.assert_not_called()
 
     def test_list_users_requires_admin(self, test_client_regular):
         """Test that listing users requires admin permissions."""
@@ -291,7 +344,7 @@ class TestManagementListUsers:
         """Test error handling when IAM manager fails."""
         # Arrange
         client, mock_iam = test_client_admin
-        mock_iam.list_users.side_effect = Exception("Connection refused")
+        mock_iam.list_users_page.side_effect = Exception("Connection refused")
 
         # Act
         response = client.get("/api/management/iam/users")
@@ -308,17 +361,20 @@ class TestManagementListUsers:
         Covers the dedup logic introduced in PR #942.
         """
         client, mock_iam = test_client_admin
-        mock_iam.list_users.return_value = [
-            {
-                "id": "svc-1",
-                "username": "service-1",
-                "email": "service-1@example.com",
-                "firstName": None,
-                "lastName": None,
-                "enabled": True,
-                "groups": [],
-            },
-        ]
+        mock_iam.list_users_page.return_value = (
+            [
+                {
+                    "id": "svc-1",
+                    "username": "service-1",
+                    "email": "service-1@example.com",
+                    "firstName": None,
+                    "lastName": None,
+                    "enabled": True,
+                    "groups": [],
+                },
+            ],
+            None,
+        )
 
         mock_cursor = MagicMock()
         mock_cursor.to_list = AsyncMock(
@@ -343,17 +399,20 @@ class TestManagementListUsers:
     def test_dedup_case_insensitive(self, test_client_admin):
         """Dedup matches usernames case-insensitively."""
         client, mock_iam = test_client_admin
-        mock_iam.list_users.return_value = [
-            {
-                "id": "svc-1",
-                "username": "Service-1",
-                "email": "svc@example.com",
-                "firstName": None,
-                "lastName": None,
-                "enabled": True,
-                "groups": [],
-            },
-        ]
+        mock_iam.list_users_page.return_value = (
+            [
+                {
+                    "id": "svc-1",
+                    "username": "Service-1",
+                    "email": "svc@example.com",
+                    "firstName": None,
+                    "lastName": None,
+                    "enabled": True,
+                    "groups": [],
+                },
+            ],
+            None,
+        )
 
         mock_cursor = MagicMock()
         mock_cursor.to_list = AsyncMock(
