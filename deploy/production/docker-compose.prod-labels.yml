@@ -11,6 +11,10 @@ services:
     labels:
       yadro.service: mcp-gateway
       yadro.workload: mcpgw
+    networks:
+      gw:
+        aliases:
+          - mcpgw-server
   mongodb:
     labels:
       yadro.service: mcp-gateway
@@ -19,8 +23,3 @@ services:
     labels:
       yadro.service: mcp-gateway
       yadro.workload: openbao
-  mcpgw:
-    networks:
-      gw:
-        aliases:
-          - mcpgw-server
