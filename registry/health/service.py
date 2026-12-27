@@ -852,6 +852,12 @@ class HealthMonitoringService:
     ) -> bool:
         """Check a single service and return True if status changed."""
 
+        # Health uses process-lifetime pooled clients. Cookies are backend
+        # session state, not shared gateway state: a cookie set by one backend
+        # must never be replayed to another backend or to a later probe of the
+        # same backend with a fresh discovery credential.
+        client.cookies.clear()
+
         previous_status = self.server_health_status.get(service_path, HealthStatus.UNKNOWN)
 
         # Local (stdio) servers run on the user's machine — registry has nothing
