@@ -1713,6 +1713,24 @@ class HealthMonitoringService:
 
                 # Check for auth failures first
                 if response.status_code in [401, 403]:
+                    # Some legacy MCP servers reject the optional ping method
+                    # even with a valid, authenticated session. A successful
+                    # authenticated tools/list is stronger evidence of a live,
+                    # authorized server than ping is, and still fails closed on
+                    # a genuine 401/403 authorization denial.
+                    tools_payload = (
+                        '{ "jsonrpc": "2.0", "id": "0", "method": "tools/list", "params": {} }'
+                    )
+                    tools_response = await self._probe_mcp_endpoint(
+                        client, endpoint, headers, tools_payload
+                    )
+                    if tools_response.status_code == 200:
+                        logger.info(
+                            f"Health check succeeded for {redact_url(endpoint)} "
+                            "via authenticated tools/list after ping 403"
+                        )
+                        return True, HealthStatus.HEALTHY
+
                     logger.info(
                         f"[TRACE] Auth failure detected ({response.status_code}) for {redact_url(endpoint)}, trying ping without auth"
                     )
