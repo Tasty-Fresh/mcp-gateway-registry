@@ -50,6 +50,7 @@ x-default-security: &default-security
 
 networks:
   gw:
+    name: ${MCP_DOCKER_NETWORK:-mcp-gateway-prod_gw}
     driver: bridge
     ipam:
       config:
