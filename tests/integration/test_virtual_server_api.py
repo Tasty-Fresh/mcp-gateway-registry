@@ -1,6 +1,7 @@
 """Integration tests for virtual server API endpoints."""
 
-from unittest.mock import AsyncMock, patch
+import logging
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -106,6 +107,20 @@ def mock_catalog_service():
     return mock
 
 
+@pytest.fixture
+def mock_rbac_service():
+    """Mock authorization RBAC service used for reachability provisioning."""
+    mock = MagicMock()
+    mock.provision_virtual_reachability = AsyncMock(
+        return_value={
+            "server": "virtual/dev-essentials",
+            "role": "baseline-consumer",
+            "already_present": False,
+        }
+    )
+    return mock
+
+
 class TestListVirtualServers:
     """Tests for GET /api/virtual-servers."""
 
@@ -136,7 +151,7 @@ class TestListVirtualServers:
 class TestCreateVirtualServer:
     """Tests for POST /api/virtual-servers."""
 
-    def test_create_success(self, client, mock_auth_admin, mock_vs_service):
+    def test_create_success(self, client, mock_auth_admin, mock_vs_service, mock_rbac_service):
         """Test creating a virtual server."""
         created_config = VirtualServerConfig(
             path="/virtual/dev-essentials",
@@ -145,9 +160,15 @@ class TestCreateVirtualServer:
         )
         mock_vs_service.create_virtual_server.return_value = created_config
 
-        with patch(
-            "registry.api.virtual_server_routes.get_virtual_server_service",
-            return_value=mock_vs_service,
+        with (
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
         ):
             response = client.post(
                 "/api/virtual-servers",
@@ -158,6 +179,74 @@ class TestCreateVirtualServer:
         data = response.json()
         assert data["path"] == "/virtual/dev-essentials"
         assert data["server_name"] == "Dev Essentials"
+
+    def test_create_provisions_reachability(
+        self, client, mock_auth_admin, mock_vs_service, mock_rbac_service, caplog
+    ):
+        """Creating a virtual server provisions its RBAC reachability rule.
+
+        Regression: the route previously referenced an unimported
+        get_rbac_service, so every create logged a NameError and left the
+        virtual path without its reachability rule.
+        """
+        created_config = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+        )
+        mock_vs_service.create_virtual_server.return_value = created_config
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="registry.api.virtual_server_routes"),
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
+        ):
+            response = client.post("/api/virtual-servers", json=SAMPLE_VS_DATA)
+
+        assert response.status_code == 201
+        mock_rbac_service.provision_virtual_reachability.assert_awaited_once_with(
+            actor="admin",
+            virtual_path="virtual/dev-essentials",
+        )
+        assert "not defined" not in caplog.text
+
+    def test_create_succeeds_when_reachability_provisioning_fails(
+        self, client, mock_auth_admin, mock_vs_service, mock_rbac_service, caplog
+    ):
+        """A reachability provisioning failure is caught and the create returns.
+
+        Fail-closed: the virtual server is created, the error is logged, and the
+        missing rule leaves access denied.
+        """
+        created_config = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+        )
+        mock_vs_service.create_virtual_server.return_value = created_config
+        mock_rbac_service.provision_virtual_reachability.side_effect = RuntimeError(
+            "rbac store unavailable"
+        )
+
+        with (
+            caplog.at_level(logging.ERROR, logger="registry.api.virtual_server_routes"),
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
+        ):
+            response = client.post("/api/virtual-servers", json=SAMPLE_VS_DATA)
+
+        assert response.status_code == 201
+        assert "Virtual reachability provisioning failed for virtual/dev-essentials" in caplog.text
 
     def test_create_requires_admin(self, client, mock_auth_user, mock_vs_service):
         """Test that creating requires admin permissions."""
@@ -248,7 +337,7 @@ class TestGetVirtualServer:
 class TestUpdateVirtualServer:
     """Tests for PUT /api/virtual-servers/{path}."""
 
-    def test_update_success(self, client, mock_auth_admin, mock_vs_service):
+    def test_update_success(self, client, mock_auth_admin, mock_vs_service, mock_rbac_service):
         """Test updating a virtual server."""
         updated_config = VirtualServerConfig(
             path="/virtual/dev-essentials",
@@ -256,9 +345,15 @@ class TestUpdateVirtualServer:
         )
         mock_vs_service.update_virtual_server.return_value = updated_config
 
-        with patch(
-            "registry.api.virtual_server_routes.get_virtual_server_service",
-            return_value=mock_vs_service,
+        with (
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
         ):
             response = client.put(
                 "/api/virtual-servers/virtual/dev-essentials",
@@ -267,6 +362,71 @@ class TestUpdateVirtualServer:
 
         assert response.status_code == 200
         assert response.json()["server_name"] == "Updated Name"
+
+    def test_update_provisions_reachability(
+        self, client, mock_auth_admin, mock_vs_service, mock_rbac_service, caplog
+    ):
+        """Updating a virtual server re-provisions its RBAC reachability rule."""
+        updated_config = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Updated Name",
+        )
+        mock_vs_service.update_virtual_server.return_value = updated_config
+
+        with (
+            caplog.at_level(logging.DEBUG, logger="registry.api.virtual_server_routes"),
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
+        ):
+            response = client.put(
+                "/api/virtual-servers/virtual/dev-essentials",
+                json={"server_name": "Updated Name"},
+            )
+
+        assert response.status_code == 200
+        mock_rbac_service.provision_virtual_reachability.assert_awaited_once_with(
+            actor="admin",
+            virtual_path="virtual/dev-essentials",
+        )
+        assert "not defined" not in caplog.text
+
+    def test_update_succeeds_when_reachability_provisioning_fails(
+        self, client, mock_auth_admin, mock_vs_service, mock_rbac_service, caplog
+    ):
+        """An update still returns when reachability provisioning fails."""
+        updated_config = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Updated Name",
+        )
+        mock_vs_service.update_virtual_server.return_value = updated_config
+        mock_rbac_service.provision_virtual_reachability.side_effect = RuntimeError(
+            "rbac store unavailable"
+        )
+
+        with (
+            caplog.at_level(logging.ERROR, logger="registry.api.virtual_server_routes"),
+            patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ),
+            patch(
+                "registry.api.virtual_server_routes.get_rbac_service",
+                return_value=mock_rbac_service,
+            ),
+        ):
+            response = client.put(
+                "/api/virtual-servers/virtual/dev-essentials",
+                json={"server_name": "Updated Name"},
+            )
+
+        assert response.status_code == 200
+        assert "Virtual reachability provisioning failed for virtual/dev-essentials" in caplog.text
 
     def test_update_requires_admin(self, client, mock_auth_user, mock_vs_service):
         """Test that updating requires admin permissions."""

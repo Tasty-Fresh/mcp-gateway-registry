@@ -24,6 +24,7 @@ from ..audit.context import set_audit_action
 from ..auth.asset_permissions import can_view_all
 from ..auth.csrf import verify_csrf_token_flexible
 from ..auth.dependencies import nginx_proxied_auth
+from ..authz.service import get_rbac_service
 from ..exceptions import (
     VirtualServerAlreadyExistsError,
     VirtualServerNotFoundError,
@@ -386,12 +387,15 @@ async def _provision_virtual_reachability(
         )
         logger.info(
             "Virtual reachability ensured: path=%s role=%s already_present=%s",
-            result.get("server"), result.get("role"), result.get("already_present"),
+            result.get("server"),
+            result.get("role"),
+            result.get("already_present"),
         )
     except Exception as exc:
         logger.error(
             "Virtual reachability provisioning failed for %s; access remains denied: %s",
-            virtual_path, exc,
+            virtual_path,
+            exc,
         )
 
 
@@ -494,9 +498,7 @@ async def update_virtual_server(
                 detail=f"Virtual server not found: {normalized}",
             )
 
-        await _provision_virtual_reachability(
-            config, user_context.get("username") or ""
-        )
+        await _provision_virtual_reachability(config, user_context.get("username") or "")
         return config
 
     except VirtualServerNotFoundError:
