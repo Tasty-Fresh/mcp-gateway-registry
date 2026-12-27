@@ -1,0 +1,21 @@
+services:
+  registry:
+    labels:
+      yadro.service: mcp-gateway
+      yadro.workload: registry
+  auth-server:
+    labels:
+      yadro.service: mcp-gateway
+      yadro.workload: auth-server
+  mcpgw:
+    labels:
+      yadro.service: mcp-gateway
+      yadro.workload: mcpgw
+  mongodb:
+    labels:
+      yadro.service: mcp-gateway
+      yadro.workload: mongodb
+  openbao:
+    labels:
+      yadro.service: mcp-gateway
+      yadro.workload: openbao
