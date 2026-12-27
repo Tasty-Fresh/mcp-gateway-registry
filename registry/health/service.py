@@ -722,7 +722,7 @@ class HealthMonitoringService:
                     "mcp_server", path, info["proxy_pass_url"]
                 )
                 selected_client = clients_by_profile.get(profile.name, client)
-                batch_coros.append(self._check_single_service(selected_client, path, info))
+                batch_coros.append(self._check_single_service(selected_client, path, info, profile))
             results = await asyncio.gather(*batch_coros, return_exceptions=True)
 
             for result in results:
@@ -848,15 +848,28 @@ class HealthMonitoringService:
             self._tool_fetch_in_flight.discard(service_path)
 
     async def _check_single_service(
+        self,
+        client: httpx.AsyncClient,
+        service_path: str,
+        server_info: dict,
+        profile=None,
+    ) -> bool:
+        # Health probes use isolated request state. A process-lifetime client
+        # must not carry cookies or connection/session state from another
+        # backend into this check.
+        if profile is not None:
+            from ..utils.url_guard import guarded_async_client
+
+            async with guarded_async_client(profile=profile) as isolated:
+                return await self._check_single_service_impl(
+                    isolated, service_path, server_info
+                )
+        return await self._check_single_service_impl(client, service_path, server_info)
+
+    async def _check_single_service_impl(
         self, client: httpx.AsyncClient, service_path: str, server_info: dict
     ) -> bool:
         """Check a single service and return True if status changed."""
-
-        # Health uses process-lifetime pooled clients. Cookies are backend
-        # session state, not shared gateway state: a cookie set by one backend
-        # must never be replayed to another backend or to a later probe of the
-        # same backend with a fresh discovery credential.
-        client.cookies.clear()
 
         previous_status = self.server_health_status.get(service_path, HealthStatus.UNKNOWN)
 
