@@ -19,3 +19,8 @@ services:
     labels:
       yadro.service: mcp-gateway
       yadro.workload: openbao
+  mcpgw:
+    networks:
+      gw:
+        aliases:
+          - mcpgw-server
