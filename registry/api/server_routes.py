@@ -839,6 +839,7 @@ async def _perform_security_scan_on_registration(
             timeout=scan_config.scan_timeout_seconds,
             mcp_endpoint=server_entry.get("mcp_endpoint"),
             credential_expected=scan_credential_expected(server_entry),
+            destination_approval=server_entry.get("destination_approval"),
         )
 
         # Handle unsafe servers
@@ -7269,6 +7270,7 @@ async def rescan_server(
             timeout=None,
             mcp_endpoint=server_info.get("mcp_endpoint"),
             credential_expected=scan_credential_expected(server_info),
+            destination_approval=server_info.get("destination_approval"),
         )
 
         # Apply the per-tool block on rescan too, not just at registration.

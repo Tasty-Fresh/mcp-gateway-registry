@@ -719,9 +719,14 @@ class HealthMonitoringService:
             batch_coros = []
             for path, info in batch:
                 profile = proxy_profile_for_entity_target(
-                    "mcp_server", path, info["proxy_pass_url"]
+                    "mcp_server",
+                    path,
+                    info["proxy_pass_url"],
+                    approved_destination=info.get("destination_approval"),
                 )
-                selected_client = clients_by_profile.get(profile.name, client)
+                selected_client = clients_by_profile.get(profile.name)
+                if selected_client is None or profile.approved_destination:
+                    selected_client = shared_guarded_async_client(profile=profile)
                 batch_coros.append(self._check_single_service(selected_client, path, info, profile))
             results = await asyncio.gather(*batch_coros, return_exceptions=True)
 
@@ -983,6 +988,7 @@ class HealthMonitoringService:
                 entity_path,
                 registered_target,
                 destination_url,
+                approved_destination=server_info.get("destination_approval"),
             )
             validate_url(destination_url, profile=profile)
         except UrlValidationError:
@@ -1515,8 +1521,13 @@ class HealthMonitoringService:
         try:
             entity_path = server_info.get("path") or server_info.get("service_path")
             registered_target = server_info.get("proxy_pass_url")
+            approval = server_info.get("destination_approval")
             profile = proxy_profile_for_entity_target(
-                "mcp_server", entity_path, registered_target, proxy_pass_url
+                "mcp_server",
+                entity_path,
+                registered_target,
+                proxy_pass_url,
+                approved_destination=approval,
             )
             validate_url(proxy_pass_url, profile=profile)
             # A privileged profile selected from the registered built-in base
@@ -1527,7 +1538,11 @@ class HealthMonitoringService:
                 if not outbound_url:
                     continue
                 outbound_profile = proxy_profile_for_entity_target(
-                    "mcp_server", entity_path, registered_target, outbound_url
+                    "mcp_server",
+                    entity_path,
+                    registered_target,
+                    outbound_url,
+                    approved_destination=approval,
                 )
                 validate_url(outbound_url, profile=outbound_profile)
         except UrlValidationError as e:
@@ -2313,7 +2328,12 @@ class HealthMonitoringService:
         self.server_health_status[service_path] = HealthStatus.CHECKING
 
         try:
-            profile = proxy_profile_for_entity_target("mcp_server", service_path, proxy_pass_url)
+            profile = proxy_profile_for_entity_target(
+                "mcp_server",
+                service_path,
+                proxy_pass_url,
+                approved_destination=server_info.get("destination_approval"),
+            )
             async with guarded_async_client(
                 profile=profile,
                 timeout=httpx.Timeout(settings.health_check_timeout_seconds),

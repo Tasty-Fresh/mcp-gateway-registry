@@ -322,6 +322,7 @@ class SecurityScannerService:
         timeout: int | None = None,
         mcp_endpoint: str | None = None,
         credential_expected: bool | None = None,
+        destination_approval: dict | None = None,
     ) -> SecurityScanResult:
         """
         Scan an MCP server for security vulnerabilities.
@@ -371,6 +372,7 @@ class SecurityScannerService:
             entity_type="mcp_server",
             entity_path=server_path,
             registered_target_url=server_url,
+            approved_destination=destination_approval,
         )
         validate_url(server_url, profile=scan_profile)
 
