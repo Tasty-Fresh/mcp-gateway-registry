@@ -1271,6 +1271,25 @@ class TestDestinationApproval:
                 transport._pin_request(request)
 
     @pytest.mark.asyncio
+    async def test_redirect_to_unapproved_destination_is_refused(self):
+        """The transport re-pins the redirect target; an unapproved hop fails.
+
+        The approval covers http://10.99.0.20:9001. A 30x redirect to
+        http://10.99.0.11:9001 is a new request through the same guarded
+        transport, so its Location URL is validated/pinned again and refused.
+        """
+        approval = await self._approval("http://10.99.0.20:9001/mcp")
+        profile = url_guard.replace(
+            url_guard.PROXY_PROFILE, approved_destination=approval
+        )
+        transport = url_guard.GuardedAsyncTransport(guard_profile=profile)
+        redirect_target = httpx.Request("GET", "http://10.99.0.11:9001/mcp")
+        assert url_guard.approval_matches_url(approval, str(redirect_target.url)) is False
+        with patch.object(url_guard, "settings", _settings()):
+            with pytest.raises(UrlValidationError):
+                transport._pin_request(redirect_target)
+
+    @pytest.mark.asyncio
     async def test_approval_pool_keys_are_destination_specific(self):
         a = await self._approval("http://10.99.0.10:9001/mcp")
         b = await self._approval("http://10.99.0.11:9001/mcp")
