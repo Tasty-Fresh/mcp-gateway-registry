@@ -952,6 +952,41 @@ def _virtual_backend_is_brokered(
     return is_builtin_airegistry_tools_target("mcp_server", base_path, proxy_pass_url)
 
 
+def _virtual_backend_uses_server_static(
+    server_info: dict[str, Any],
+    egress_mode: str,
+) -> bool:
+    """Return True when the hop can vend this backend's shared static credential.
+
+    A server registered with Backend Authentication ``bearer``/``api_key`` and a
+    stored (encrypted) credential uses ONE operator credential for every caller.
+    The egress vend already resolves that credential to an explicit
+    ``mode=server_static`` result, but only while no per-user egress mode is
+    configured. This predicate mirrors exactly that selection so the virtual
+    renderer can keep such a backend instead of treating it as uncredentialed.
+
+    It must stay narrow:
+      - ``egress_mode`` is none/unset (one of the per-user modes owns the hop and
+        must never fall through to static);
+      - ``auth_scheme`` is exactly ``bearer`` or ``api_key`` (the two shapes
+        ``mcp_client.static_auth_header`` can build);
+      - a ciphertext is present. Presence is enough here: decryption happens in
+        the vend, and an undecryptable ciphertext fails closed there.
+
+    Args:
+        server_info: The selected server document for the backend.
+        egress_mode: The backend's egress_auth_mode.
+
+    Returns:
+        True when the backend's shared static credential is vendable.
+    """
+    if egress_mode not in (None, "", "none"):
+        return False
+    if (server_info.get("auth_scheme") or "none") not in ("bearer", "api_key"):
+        return False
+    return bool(server_info.get("auth_credential_encrypted"))
+
+
 def _virtual_backend_lacks_credential(
     server_info: dict[str, Any],
     egress_mode: str,
@@ -960,12 +995,20 @@ def _virtual_backend_lacks_credential(
 ) -> bool:
     """Return True when a virtual backend needs a credential the gateway cannot send.
 
-    The virtual backend hop attaches no registry-level credential, so a backend
-    registered with one (auth_scheme other than "none"), or one whose health
-    check got 401/403 (healthy-auth-expired), would list tools that fail when
-    called (issue #2079). Only a brokered backend gets a credential on the MCP
-    proxy hop, from the egress broker or the caller, so brokered backends are
-    never excluded here.
+    Every virtual backend goes through the auth-server MCP proxy. That hop can
+    supply a credential in three cases: a per-user egress mode is configured
+    (oauth_user/obo_exchange/pat/basic), the backend is the built-in registry
+    tools target (relayed ingress bearer), or the backend carries a shared
+    server-level ``bearer``/``api_key`` credential vendable as
+    ``mode=server_static`` while no per-user mode is set. A backend in one of
+    those cases must not be dropped merely because it has ``auth_scheme`` set.
+
+    A backend that still gets no credential (auth_scheme set but no vendable
+    ciphertext, or an unsupported scheme), or one whose health check got 401/403
+    (``healthy-auth-expired``), would list tools that fail when called, so it is
+    left out. The latter applies to a shared static credential too: if the
+    upstream rejected the stored credential during health, listing its tools is
+    misleading.
 
     Args:
         server_info: The selected server document for the backend.
@@ -979,6 +1022,8 @@ def _virtual_backend_lacks_credential(
     """
     if _virtual_backend_is_brokered(egress_mode, base_path, server_info.get("proxy_pass_url")):
         return False
+    if _virtual_backend_uses_server_static(server_info, egress_mode):
+        return _server_health_status(health_key) == HealthStatus.HEALTHY_AUTH_EXPIRED
     if (server_info.get("auth_scheme") or "none") != "none":
         return True
     return _server_health_status(health_key) == HealthStatus.HEALTHY_AUTH_EXPIRED

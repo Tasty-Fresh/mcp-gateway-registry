@@ -1298,11 +1298,11 @@ class TestGenerateVirtualBackendLocations:
         assert "location = /_vs_backend_github {" not in result
 
     @pytest.mark.asyncio
-    async def test_registry_credential_backend_is_left_out(
+    async def test_registry_credential_without_ciphertext_is_left_out(
         self,
         mock_server_repository,
     ):
-        """The virtual path never sends a registry-level credential (#2079)."""
+        """An auth_scheme with no vendable ciphertext is still uncredentialed (#2079)."""
         mock_server_repository.get.return_value = {
             "is_enabled": True,
             "auth_scheme": "bearer",
@@ -1313,6 +1313,104 @@ class TestGenerateVirtualBackendLocations:
         result = await NginxConfigService()._generate_virtual_backend_locations([_make_vs_config()])
 
         assert "location = /_vs_backend_github {" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheme", ["bearer", "api_key"])
+    async def test_server_static_backend_is_routed(
+        self,
+        mock_server_repository,
+        scheme,
+    ):
+        """A shared operator bearer/api_key is vendable on the virtual hop.
+
+        Regression for the pre-fix gate: ``auth_scheme`` alone excluded the
+        backend even though ``mode=server_static`` can supply it.
+        """
+        mock_server_repository.get.return_value = {
+            "is_enabled": True,
+            "auth_scheme": scheme,
+            "auth_credential_encrypted": "ciphertext",
+            "egress_auth_mode": "none",
+            "proxy_pass_url": "https://backend.example.com/mcp",
+            "tool_list": [{"name": "search", "inputSchema": {"type": "object"}}],
+        }
+        vs = _make_vs_config()
+        from registry.core.nginx_service import NginxConfigService
+
+        result = await NginxConfigService()._generate_virtual_backend_locations([vs])
+        with TemporaryDirectory() as tmpdir:
+            mapping = await _write_mappings_and_read(vs, tmpdir)
+
+        assert "location = /_vs_backend_github {" in result
+        assert len(mapping["tools"]) == 1
+        assert mapping["tools"][0]["name"] == "github__search"
+        assert mapping["tools"][0]["original_name"] == "search"
+        assert mapping["tools"][0]["egress_auth_mode"] == "none"
+
+    @pytest.mark.asyncio
+    async def test_server_static_backend_auth_expired_is_left_out(
+        self,
+        mock_server_repository,
+        _backends_healthy,
+    ):
+        """If the upstream rejected the stored credential, do not advertise tools."""
+        _backends_healthy.return_value = "healthy-auth-expired"
+        mock_server_repository.get.return_value = {
+            "is_enabled": True,
+            "auth_scheme": "bearer",
+            "auth_credential_encrypted": "ciphertext",
+            "egress_auth_mode": "none",
+            "proxy_pass_url": "https://backend.example.com/mcp",
+        }
+        from registry.core.nginx_service import NginxConfigService
+
+        result = await NginxConfigService()._generate_virtual_backend_locations([_make_vs_config()])
+
+        assert "location = /_vs_backend_github {" not in result
+
+    @pytest.mark.asyncio
+    async def test_unsupported_auth_scheme_with_ciphertext_is_left_out(
+        self,
+        mock_server_repository,
+    ):
+        """Only bearer/api_key map to a shared static header."""
+        mock_server_repository.get.return_value = {
+            "is_enabled": True,
+            "auth_scheme": "oauth",
+            "auth_credential_encrypted": "ciphertext",
+            "egress_auth_mode": "none",
+            "proxy_pass_url": "https://backend.example.com/mcp",
+        }
+        from registry.core.nginx_service import NginxConfigService
+
+        result = await NginxConfigService()._generate_virtual_backend_locations([_make_vs_config()])
+
+        assert "location = /_vs_backend_github {" not in result
+
+    @pytest.mark.asyncio
+    async def test_per_user_mode_wins_over_stored_static_credential(
+        self,
+        mock_server_repository,
+    ):
+        """A delegated mode keeps its hop; it must never be reclassified as static."""
+        mock_server_repository.get.return_value = {
+            "is_enabled": True,
+            "auth_scheme": "bearer",
+            "auth_credential_encrypted": "ciphertext",
+            "egress_auth_mode": "pat",
+            "proxy_pass_url": "https://backend.example.com/mcp",
+            "tool_list": [{"name": "search", "inputSchema": {"type": "object"}}],
+        }
+        vs = _make_vs_config()
+        from registry.core.nginx_service import NginxConfigService
+
+        result = await NginxConfigService()._generate_virtual_backend_locations([vs])
+        with TemporaryDirectory() as tmpdir:
+            mapping = await _write_mappings_and_read(vs, tmpdir)
+
+        assert "location = /_vs_backend_github {" in result
+        assert mapping["tools"][0]["egress_auth_mode"] == "pat"
+        assert mapping["tools"][0]["live_discovery"] is True
 
     @pytest.mark.asyncio
     async def test_health_is_read_for_the_active_document_path(
@@ -1772,3 +1870,105 @@ class TestEncodePathForLocation:
         encoded = NginxConfigService._encode_path_for_location("/ai.smithery-test/x_y")
         assert re.fullmatch(r"[A-Za-z0-9_.\-]+", encoded)
 
+
+
+class TestVirtualBackendCredentialGate:
+    """The virtual render gate must mirror the egress vend's server_static mode."""
+
+    @pytest.mark.parametrize("mode", [None, "", "none"])
+    @pytest.mark.parametrize("scheme", ["bearer", "api_key"])
+    def test_server_static_is_vendable_without_egress_mode(self, mode, scheme):
+        from registry.core.nginx_service import _virtual_backend_uses_server_static
+
+        server = {
+            "auth_scheme": scheme,
+            "auth_credential_encrypted": "ciphertext",
+        }
+        assert _virtual_backend_uses_server_static(server, mode) is True
+
+    @pytest.mark.parametrize("mode", ["pat", "oauth_user", "obo_exchange", "basic"])
+    def test_per_user_modes_are_not_server_static(self, mode):
+        from registry.core.nginx_service import _virtual_backend_uses_server_static
+
+        server = {
+            "auth_scheme": "bearer",
+            "auth_credential_encrypted": "ciphertext",
+        }
+        assert _virtual_backend_uses_server_static(server, mode) is False
+
+    @pytest.mark.parametrize(
+        "server",
+        [
+            {"auth_scheme": "bearer"},
+            {"auth_scheme": "api_key"},
+            {"auth_scheme": "oauth", "auth_credential_encrypted": "ciphertext"},
+            {"auth_scheme": "none", "auth_credential_encrypted": "ciphertext"},
+            {},
+        ],
+        ids=["bearer-no-cred", "apikey-no-cred", "oauth", "none", "empty"],
+    )
+    def test_non_vendable_shapes_are_not_server_static(self, server):
+        from registry.core.nginx_service import _virtual_backend_uses_server_static
+
+        assert _virtual_backend_uses_server_static(server, "none") is False
+
+    @pytest.mark.parametrize(
+        ("server", "status", "expected"),
+        [
+            (
+                {"auth_scheme": "bearer", "auth_credential_encrypted": "c"},
+                "healthy",
+                False,
+            ),
+            (
+                {"auth_scheme": "bearer", "auth_credential_encrypted": "c"},
+                "healthy-auth-expired",
+                True,
+            ),
+            ({"auth_scheme": "bearer"}, "healthy", True),
+            ({"auth_scheme": "none"}, "healthy", False),
+            ({"auth_scheme": "none"}, "healthy-auth-expired", True),
+        ],
+        ids=[
+            "static-healthy-allowed",
+            "static-auth-expired-denied",
+            "static-no-ciphertext-denied",
+            "plain-healthy-allowed",
+            "plain-auth-expired-denied",
+        ],
+    )
+    def test_lacks_credential_matrix(self, server, status, expected):
+        from registry.core.nginx_service import _virtual_backend_lacks_credential
+
+        with patch(
+            "registry.core.nginx_service._server_health_status",
+            return_value=status,
+        ):
+            assert (
+                _virtual_backend_lacks_credential(
+                    server, "none", "/github", "/github"
+                )
+                is expected
+            )
+
+    @pytest.mark.parametrize("mode", ["pat", "oauth_user", "obo_exchange", "basic"])
+    def test_per_user_mode_is_always_brokered(self, mode):
+        """A delegated backend keeps its hop even with a stored static credential."""
+        from registry.core.nginx_service import _virtual_backend_lacks_credential
+
+        with patch(
+            "registry.core.nginx_service._server_health_status",
+            return_value="healthy-auth-expired",
+        ):
+            assert (
+                _virtual_backend_lacks_credential(
+                    {
+                        "auth_scheme": "bearer",
+                        "auth_credential_encrypted": "ciphertext",
+                    },
+                    mode,
+                    "/github",
+                    "/github",
+                )
+                is False
+            )
