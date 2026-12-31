@@ -662,6 +662,23 @@ curl -X POST "https://mcpgateway.example.com/api/servers/github-mcp/mcp/egress-a
   `oauth_user` (per-user 3LO OAuth), `obo_exchange` (on-behalf-of token
   exchange, nothing vaulted), or `pat` (per-user static PAT / API key vaulted
   with a bounded TTL). See [egress modes](design/egress-auth-design.md#the-egress-modes).
+
+### Shared server credential (bearer or api_key)
+
+A server whose Backend Authentication is `bearer` or `api_key` already has ONE
+operator credential, stored as `auth_credential_encrypted` and encrypted with
+the gateway `SECRET_KEY`. With `egress_auth_mode` left at `none`, the proxy hop
+injects that same credential on every call, direct and virtual, through the same
+vend and the same `registry/core/mcp_client.py` builder that discovery and
+health use. Nothing is stored in the per-user vault and no caller supplies it.
+
+The authentication mode governs the choice. When `egress_auth_mode` is
+`oauth_user`, `obo_exchange`, `pat` or `basic`, that delegated path is used and
+a failure (no connection, failed refresh, failed OBO exchange) never falls back
+to the shared credential. The vend decrypts and returns the shared header only
+after the caller's server/tool grant was authorized and the exact destination
+passed the credential-bearing URL guard, and the proxy hop removes any echoed
+copy of the value from the reply. The MCP client never sees the credential.
 - `client_secret` is **write-only** — it is Fernet-encrypted with the gateway
   `SECRET_KEY` at rest and never returned by the `GET` endpoint. Rotating
   `SECRET_KEY` invalidates stored secrets.

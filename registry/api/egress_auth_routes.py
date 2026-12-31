@@ -18,6 +18,7 @@ Security model for POST /internal/egress-token:
   are checked against the live registration and write-time credential binding.
 """
 
+import asyncio
 import base64
 import logging
 import re
@@ -212,6 +213,80 @@ def _derive_pat_inject_header(server: dict) -> tuple[str, str]:
 def _pat_max_ttl_days() -> int:
     """Configured PAT lifetime cap in days (EGRESS_PAT_MAX_TTL_DAYS, default 30)."""
     return int(getattr(settings, "egress_pat_max_ttl_days", _PAT_MAX_TTL_SECONDS // 86400))
+
+
+async def _vend_server_static_credential(
+    server: dict,
+    server_path: str,
+    requested_upstream: str,
+) -> tuple[str, str] | None:
+    """Decrypt a server's shared static backend credential for the proxy hop.
+
+    This is the shared-credential counterpart of the per-user vault vend: a
+    server configured with Backend Authentication ``bearer``/``api_key`` uses
+    ONE operator credential for every caller, the same one discovery and health
+    already send. The value is built by the ONE static builder the discovery
+    path uses (``mcp_client.static_auth_header``), so the header name/value
+    shape and the Fernet decryption are never duplicated here.
+
+    Preconditions, both established by the caller before this runs:
+      - the caller's server/tool grant was authorized (the auth-server hop
+        authorizes the forwarded body before it calls this vend);
+      - the exact outbound destination was resolved and matched to the signed
+        upstream claim of the verified proxy token.
+
+    This adds the remaining fail-closed gate: the exact destination must pass
+    the credential-bearing URL guard, so no shared credential is decrypted or
+    vended for a blocked (metadata/credential-endpoint) target.
+
+    Args:
+        server: The server record with ``auth_scheme`` and
+            ``auth_credential_encrypted``.
+        server_path: The registered path, for a non-secret log line.
+        requested_upstream: The exact validated outbound destination.
+
+    Returns:
+        ``(header_name, header_value)`` or None when the credential is not
+        usable (missing ciphertext, undecryptable, or blocked destination).
+    """
+    from registry.core.mcp_client import static_auth_header
+    from registry.exceptions import UrlValidationError
+    from registry.utils.url_guard import EGRESS_UPSTREAM_PROFILE, validate_url
+
+    try:
+        # validate_url resolves DNS; keep that lookup off the event loop (it is
+        # a sync function). The auth-server hop re-resolves and pins the connect
+        # IP under the same credential-bearing profile, so a rebind after this
+        # check is still refused there.
+        await asyncio.to_thread(
+            validate_url, requested_upstream, profile=EGRESS_UPSTREAM_PROFILE
+        )
+    except UrlValidationError as exc:
+        logger.warning(
+            "egress vend: shared static credential withheld for %s: destination %s "
+            "failed the URL guard (%s)",
+            server_path,
+            redact_url(requested_upstream),
+            exc,
+        )
+        return None
+
+    header = static_auth_header(server)
+    if header is None:
+        logger.warning(
+            "egress vend: shared static credential unavailable for %s (scheme=%r encrypted=%s)",
+            server_path,
+            server.get("auth_scheme"),
+            bool(server.get("auth_credential_encrypted")),
+        )
+        return None
+
+    logger.info(
+        "egress vend: vending shared static credential for %s scheme=%s",
+        server_path,
+        server.get("auth_scheme"),
+    )
+    return header
 
 
 def _resolve_pat_ttl_seconds(
@@ -644,10 +719,27 @@ class EgressTokenResponse(BaseModel):
     )
     # obo_exchange directive (returned instead of a token; the exchange runs in
     # auth_server, which holds the gateway's IdP creds and the raw ingress JWT).
+    # 'server_static' is the shared server-level bearer/api_key credential: the
+    # hop injects the returned header value and never forwards it to the client.
     mode: str | None = Field(
         default=None,
         description="Egress mode for this server: 'obo_exchange' when the caller "
-        "should perform a same-IdP OBO token exchange instead of a vault vend.",
+        "should perform a same-IdP OBO token exchange instead of a vault vend; "
+        "'server_static' when the hop should inject the server's shared static "
+        "backend credential.",
+    )
+    # server_static: the full header (name + value) the hop injects on egress.
+    # Set only on a server_static result and only after the caller's grant and
+    # the exact destination were authorized. Internal to the service-token hop:
+    # never rendered into discovery, logs, errors or a consumer response.
+    static_header_name: str | None = Field(
+        default=None,
+        description="server_static: HTTP header to inject the shared credential into.",
+    )
+    static_value: str | None = Field(
+        default=None,
+        description="server_static: complete header value to inject "
+        "(e.g. 'Bearer <credential>' or the bare api_key).",
     )
     obo_target_audience: str | None = Field(
         default=None,
@@ -1002,9 +1094,19 @@ async def vend_egress_token(
         return EgressTokenResponse(consent_required=True)
 
     egress_mode = server.get("egress_auth_mode")
-    if egress_mode not in ("oauth_user", "obo_exchange", "pat", "basic"):
-        return EgressTokenResponse(consent_required=True)
-    if egress_mode != "basic" and not server.get("egress_oauth"):
+    per_user_mode = egress_mode in ("oauth_user", "obo_exchange", "pat", "basic")
+    if per_user_mode:
+        if egress_mode != "basic" and not server.get("egress_oauth"):
+            return EgressTokenResponse(consent_required=True)
+    elif not (
+        # Authentication mode governs selection: shared static is vended ONLY
+        # when no per-user mode is configured. An unknown/unset-like mode is a
+        # misconfiguration and must not be read as "none" -- fail closed below
+        # by leaving it out of this tuple.
+        egress_mode in (None, "", "none")
+        and (server.get("auth_scheme") or "none") in ("bearer", "api_key")
+        and server.get("auth_credential_encrypted")
+    ):
         return EgressTokenResponse(consent_required=True)
 
     binding = mcp_proxy_route_binding(claims)
@@ -1025,6 +1127,21 @@ async def vend_egress_token(
         )
     # The credential must have been approved for this exact destination.
     requested_upstream = approved_url
+
+    # Shared server-static bearer/api_key: one operator credential, injected by
+    # the hop for every caller. It is vended only on the no-per-user-mode branch
+    # above, so a failed delegated auth/authorization can never fall back to it.
+    if not per_user_mode:
+        static = await _vend_server_static_credential(server, server_path, requested_upstream)
+        if static is None:
+            return EgressTokenResponse(consent_required=True)
+        header_name, header_value = static
+        return EgressTokenResponse(
+            mode="server_static",
+            static_header_name=header_name,
+            static_value=header_value,
+        )
+
     if egress_mode == "basic":
         return await _vend_basic_credential(server, server_path, requested_upstream)
 

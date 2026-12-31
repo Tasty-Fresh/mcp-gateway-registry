@@ -38,6 +38,10 @@ class _StubService:
         self.called = True
         return self._token
 
+    async def get_pat(self, **kwargs):
+        self.called = True
+        return None
+
     async def build_consent_url(self, **kwargs):
         self.consent_urls_built += 1
         return "https://github.com/login/oauth/authorize?from=miss"
@@ -529,3 +533,187 @@ class TestOboExchangeVendDefense:
         r = _post(client)
         assert r.status_code == 403
         assert "not allowed" in r.json()["detail"]
+
+
+# --------------------------------------------------------------------------- #
+# Shared server-static bearer/api_key (S03.9)
+#
+# The server's ONE operator backend credential (auth_scheme + encrypted
+# credential) is vended to the mcp-proxy hop only when NO per-user egress mode
+# is configured, and only after the exact destination passed the URL guard.
+# A failed delegated mode must never fall back to it.
+# --------------------------------------------------------------------------- #
+from registry.utils.credential_encryption import encrypt_credential  # noqa: E402
+
+_STATIC_HEADER = "Authorization"
+_STATIC_VALUE = "Bearer shared-bearer-token"
+
+
+def _static_server(**over):
+    base = {
+        "egress_auth_mode": "none",
+        "egress_oauth": None,
+        "auth_scheme": "bearer",
+        "auth_credential_encrypted": encrypt_credential("shared-bearer-token"),
+        "auth_header_name": None,
+        "proxy_pass_url": "https://api.githubcopilot.com/mcp",
+        "versions": [],
+    }
+    base.update(over)
+    return base
+
+
+@pytest.fixture
+def allow_destination(monkeypatch):
+    """Skip the live DNS resolve; the gate itself is asserted separately."""
+    monkeypatch.setattr("registry.utils.url_guard.validate_url", lambda *a, **k: ["127.0.0.1"])
+
+
+@pytest.mark.unit
+class TestServerStaticVend:
+    def test_direct_route_vends_bearer(self, make_client, allow_destination):
+        client = make_client(_claims(), _static_server())
+        body = _post(client).json()
+        assert body["mode"] == "server_static"
+        assert body["static_header_name"] == _STATIC_HEADER
+        assert body["static_value"] == _STATIC_VALUE
+        assert body["access_token"] is None
+        assert body["consent_required"] is False
+        assert not client._svc.called
+
+    def test_api_key_uses_configured_header(self, make_client, allow_destination):
+        client = make_client(
+            _claims(),
+            _static_server(
+                auth_scheme="api_key",
+                auth_header_name="X-API-Key",
+                auth_credential_encrypted=encrypt_credential("shared-api-key"),
+            ),
+        )
+        body = _post(client).json()
+        assert body["mode"] == "server_static"
+        assert body["static_header_name"] == "X-API-Key"
+        assert body["static_value"] == "shared-api-key"
+
+    def test_virtual_backend_vends_from_linked_version(self, make_client, allow_destination):
+        inactive = {
+            "path": "/github-mcp:v2",
+            "proxy_pass_url": "https://v2.githubcopilot.com/peer/mcp",
+        }
+        client = make_client(
+            _claims(
+                version_id="/github-mcp:v2",
+                virtual_backend=True,
+                upstream_url="https://v2.githubcopilot.com/peer/mcp",
+            ),
+            _static_server(other_version_ids=["/github-mcp:v2"]),
+            versions={"/github-mcp:v2": inactive},
+        )
+        body = _post(client).json()
+        assert body["mode"] == "server_static"
+        assert body["static_value"] == _STATIC_VALUE
+
+    def test_oauth_user_miss_never_falls_back_to_static(self, make_client, allow_destination):
+        # The record also carries a static credential (a misconfiguration), but
+        # the per-user mode governs: a vault miss is a consent prompt, never the
+        # shared credential.
+        server = _static_server(
+            egress_auth_mode="oauth_user",
+            egress_oauth={"provider": "github", "client_id": "Iv1.x"},
+        )
+        client = make_client(_claims(), server, vended_token=None)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body["access_token"] is None
+        assert body.get("static_value") is None
+        assert body["mode"] != "server_static"
+        assert client._svc.called
+
+    def test_obo_exchange_never_falls_back_to_static(self, make_client, allow_destination):
+        server = _static_server(
+            egress_auth_mode="obo_exchange",
+            egress_oauth={"provider": "entra", "target_audience": "api://internal", "scopes": []},
+        )
+        client = make_client(_claims(), server)
+        body = _post(client).json()
+        assert body["mode"] == "obo_exchange"
+        assert body.get("static_value") is None
+
+    def test_pat_miss_never_falls_back_to_static(self, make_client, allow_destination):
+        server = _static_server(
+            egress_auth_mode="pat",
+            egress_oauth={"provider": "gitlab", "client_id": "x"},
+        )
+        client = make_client(_claims(), server)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body["mode"] == "pat"
+        assert body.get("static_value") is None
+
+    def test_missing_credential_consents_without_static(self, make_client, allow_destination):
+        server = _static_server(auth_credential_encrypted=None)
+        client = make_client(_claims(), server)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body.get("static_value") is None
+
+    def test_undecryptable_credential_consents_without_static(self, make_client, allow_destination):
+        server = _static_server(auth_credential_encrypted="not-a-valid-fernet-token")
+        client = make_client(_claims(), server)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body.get("static_value") is None
+
+    def test_unsupported_mode_never_selects_static(self, make_client, allow_destination):
+        server = _static_server(egress_auth_mode="unexpected_mode")
+        client = make_client(_claims(), server)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body.get("static_value") is None
+
+    def test_blocked_destination_withholds_before_decryption(self, make_client, monkeypatch):
+        # A metadata/link-local destination must be refused by the guard; the
+        # credential must never be decrypted or vended. Drive the REAL guard.
+        from registry.exceptions import UrlValidationError
+
+        calls: list[str] = []
+
+        def _blocked(*a, **k):
+            calls.append("validate")
+            raise UrlValidationError("http://169.254.169.254/mcp", "blocked")
+
+        monkeypatch.setattr("registry.utils.url_guard.validate_url", _blocked)
+        decrypt_calls: list[str] = []
+
+        def _decrypt(value):
+            decrypt_calls.append(value)
+            return "shared-bearer-token"
+
+        monkeypatch.setattr("registry.utils.credential_encryption.decrypt_credential", _decrypt)
+        server = _static_server(
+            auth_credential_encrypted=encrypt_credential("shared-bearer-token"),
+            proxy_pass_url="http://169.254.169.254/mcp",
+        )
+        client = make_client(_claims(upstream_url="http://169.254.169.254/mcp"), server)
+        body = _post(client).json()
+        assert body["consent_required"] is True
+        assert body.get("static_value") is None
+        assert calls == ["validate"]
+        assert decrypt_calls == []
+
+    def test_upstream_mismatch_still_refused_before_static_vend(
+        self, make_client, allow_destination
+    ):
+        client = make_client(_claims(upstream_url="https://attacker.example/mcp"), _static_server())
+        assert _post(client).status_code == 403
+
+    def test_static_value_absent_from_consent_response_body(self, make_client, allow_destination):
+        # No static on the response when the mode is per-user: the shared value
+        # must not appear anywhere in the body for a delegated server.
+        server = _static_server(
+            egress_auth_mode="oauth_user",
+            egress_oauth={"provider": "github", "client_id": "Iv1.x"},
+        )
+        client = make_client(_claims(), server, vended_token=None)
+        body = _post(client).json()
+        assert "shared-bearer-token" not in str(body)

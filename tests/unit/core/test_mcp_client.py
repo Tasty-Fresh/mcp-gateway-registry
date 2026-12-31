@@ -31,6 +31,7 @@ from registry.core.mcp_client import (
     mcp_client_service,
     normalize_sse_endpoint_url,
     normalize_sse_endpoint_url_for_request,
+    static_auth_header,
 )
 
 # =============================================================================
@@ -1392,3 +1393,61 @@ async def test_discover_streamable_http_sends_headers_on_sdk_http_client():
     assert http_client.headers["X-Test"] == "1"
     assert http_client.headers["Authorization"] == "Bearer t"
     assert transport_factory.call_args.args[0] == "https://h.example/mcp"
+
+
+@pytest.mark.unit
+class TestStaticAuthHeader:
+    """The ONE static bearer/api_key builder shared by discovery and the proxy
+    egress vend. Pins the two header shapes and the fail-closed cases."""
+
+    def test_bearer_prefixes_scheme(self):
+        with patch(
+            "registry.utils.credential_encryption.decrypt_credential",
+            return_value="plaintext-token",
+        ):
+            header = static_auth_header(
+                {
+                    "auth_scheme": "bearer",
+                    "auth_credential_encrypted": "ciphertext",
+                    "auth_header_name": None,
+                }
+            )
+        assert header == ("Authorization", "Bearer plaintext-token")
+
+    def test_api_key_is_bare_in_configured_header(self):
+        with patch(
+            "registry.utils.credential_encryption.decrypt_credential",
+            return_value="plaintext-key",
+        ):
+            header = static_auth_header(
+                {
+                    "auth_scheme": "api_key",
+                    "auth_credential_encrypted": "ciphertext",
+                    "auth_header_name": "X-Custom-Key",
+                }
+            )
+        assert header == ("X-Custom-Key", "plaintext-key")
+
+    @pytest.mark.parametrize(
+        "server",
+        [
+            None,
+            {},
+            {"auth_scheme": "none", "auth_credential_encrypted": "ciphertext"},
+            {"auth_scheme": "oauth", "auth_credential_encrypted": "ciphertext"},
+            {"auth_scheme": "bearer"},
+            {"auth_scheme": "api_key"},
+        ],
+    )
+    def test_no_static_credential_returns_none(self, server):
+        assert static_auth_header(server) is None
+
+    def test_undecryptable_credential_returns_none(self):
+        with patch(
+            "registry.utils.credential_encryption.decrypt_credential",
+            return_value=None,
+        ):
+            header = static_auth_header(
+                {"auth_scheme": "bearer", "auth_credential_encrypted": "ciphertext"}
+            )
+        assert header is None

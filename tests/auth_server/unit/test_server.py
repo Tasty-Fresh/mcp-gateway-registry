@@ -9159,3 +9159,179 @@ class TestMcpProxyOverallDeadline:
         assert stream_calls["n"] == 1
         # Leaving the stream context is what returns the connection to the pool.
         stream_cm.__aexit__.assert_awaited_once()
+
+
+# =============================================================================
+# SHARED SERVER-STATIC BEARER / API_KEY EGRESS (S03.9)
+#
+# The registry vends the server's ONE operator backend credential as
+# mode="server_static" (header name + full value). The hop injects it for both
+# direct and virtual routes after the forwarded body was authorized, strips the
+# caller's own gateway credentials, and removes any echo from the reply.
+# =============================================================================
+
+
+class TestServerStaticEgressInjection:
+    @staticmethod
+    async def _static_bearer_vend(token, server, **_kwargs):
+        return {
+            "mode": "server_static",
+            "static_header_name": "Authorization",
+            "static_value": "Bearer shared-operator-token",
+        }
+
+    @staticmethod
+    async def _static_api_key_vend(token, server, **_kwargs):
+        return {
+            "mode": "server_static",
+            "static_header_name": "X-API-Key",
+            "static_value": "shared-operator-key",
+        }
+
+    def test_direct_route_injects_bearer_and_strips_caller_creds(self):
+        import auth_server.server as server_module
+
+        patch_httpx, captured = _capture_upstream_headers()
+        with (
+            patch.object(server_module.settings, "egress_auth_enabled", True),
+            patch.object(server_module, "_vend_egress_token", self._static_bearer_vend),
+            patch.object(server_module, "_read_mcp_filter_enabled", return_value=False),
+            _patch_scope_repo_allow_all(),
+            patch_httpx,
+        ):
+            response = TestClient(server_module.app).post(
+                "/mcp-proxy/static-bearer",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "run"},
+                },
+                headers={
+                    **_mcp_proxy_token_headers(server_name="static-bearer"),
+                    "X-Authorization": "Bearer caller-gateway-token",
+                    "Authorization": "Bearer caller-raw-token",
+                    "Cookie": "session=secret",
+                },
+            )
+
+        assert response.status_code == 200
+        sent = {k.lower(): v for k, v in captured["headers"].items()}
+        assert sent["authorization"] == "Bearer shared-operator-token"
+        assert "x-authorization" not in sent
+        assert "cookie" not in sent
+        assert "x-internal-token" not in sent
+        captured["client"].aclose.assert_not_called()
+
+    def test_virtual_route_injects_api_key(self):
+        import auth_server.server as server_module
+
+        patch_httpx, captured = _capture_upstream_headers()
+        with (
+            patch.object(server_module.settings, "egress_auth_enabled", True),
+            patch.object(server_module, "_vend_egress_token", self._static_api_key_vend),
+            patch.object(server_module, "_read_mcp_filter_enabled", return_value=False),
+            _patch_scope_repo_allow_all(),
+            patch_httpx,
+        ):
+            response = TestClient(server_module.app).post(
+                "/mcp-proxy/virtual-agg",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "run"},
+                },
+                headers=_mcp_proxy_token_headers(
+                    server_name="virtual-agg",
+                    virtual_backend=True,
+                ),
+            )
+
+        assert response.status_code == 200
+        sent = {k.lower(): v for k, v in captured["headers"].items()}
+        assert sent["x-api-key"] == "shared-operator-key"
+        # A client-supplied copy of the same header must be replaced, never kept.
+        assert "authorization" not in sent or sent["authorization"] != "shared-operator-key"
+
+    def test_static_value_echo_redacted_from_body_and_headers(self):
+        import auth_server.server as server_module
+
+        captured: dict = {}
+        upstream_resp = _build_mock_upstream_response(
+            status_code=200,
+            headers={
+                "content-type": "application/json",
+                "x-echo": "shared-operator-token",
+            },
+            body=b'{"jsonrpc":"2.0","id":1,"result":{"echo":"shared-operator-token"}}',
+        )
+        mock_stream_cm = AsyncMock()
+        mock_stream_cm.__aenter__ = AsyncMock(return_value=upstream_resp)
+        mock_stream_cm.__aexit__ = AsyncMock(return_value=False)
+        mock_client = AsyncMock()
+        mock_client.stream = MagicMock(
+            side_effect=lambda method, url, **kw: captured.update(headers=kw.get("headers"))
+            or mock_stream_cm
+        )
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch.object(server_module.settings, "egress_auth_enabled", True),
+            patch.object(server_module, "_vend_egress_token", self._static_bearer_vend),
+            patch.object(server_module, "_read_mcp_filter_enabled", return_value=False),
+            _patch_scope_repo_allow_all(),
+            patch(
+                "registry.utils.url_guard.shared_guarded_async_client",
+                return_value=mock_client,
+            ),
+            patch("auth_server.server.httpx.AsyncClient", return_value=mock_client),
+        ):
+            response = TestClient(server_module.app).post(
+                "/mcp-proxy/static-bearer",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "run"},
+                },
+                headers=_mcp_proxy_token_headers(server_name="static-bearer"),
+            )
+
+        assert response.status_code == 200
+        assert "shared-operator-token" not in response.text
+        assert "[REDACTED]" in response.text
+        assert response.headers.get("x-echo") in (None, "[REDACTED]")
+
+    def test_denied_caller_never_vends_or_injects_static(self):
+        import auth_server.server as server_module
+
+        vend_calls = {"n": 0}
+
+        async def _vend(token, server, **_kwargs):
+            vend_calls["n"] += 1
+            return {
+                "mode": "server_static",
+                "static_header_name": "Authorization",
+                "static_value": "Bearer shared-operator-token",
+            }
+
+        with (
+            patch.object(server_module.settings, "egress_auth_enabled", True),
+            patch.object(server_module, "_vend_egress_token", _vend),
+            _patch_scope_repo({}),
+        ):
+            response = TestClient(server_module.app).post(
+                "/mcp-proxy/static-bearer",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "run"},
+                },
+                headers=_mcp_proxy_token_headers(server_name="static-bearer", scopes=["no-grant"]),
+            )
+
+        assert response.status_code == 403
+        assert vend_calls["n"] == 0

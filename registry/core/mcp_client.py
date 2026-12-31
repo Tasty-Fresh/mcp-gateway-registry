@@ -492,6 +492,64 @@ def normalize_sse_endpoint_url(endpoint_url: str) -> str:
     return endpoint_url
 
 
+def static_auth_header(server_info: dict | None) -> tuple[str, str] | None:
+    """Build the header a server's static backend credential authenticates with.
+
+    The ONE place the ``bearer``/``api_key`` header shapes are decided, shared by
+    the discovery/health header builder (:func:`_build_headers_for_server`) and the
+    proxy egress broker (``POST /internal/egress-token``), so the two paths can
+    never drift. Decryption is Fernet via the existing
+    ``credential_encryption.decrypt_credential``; this function adds no crypto and
+    reads no parallel credential store -- it reads the same
+    ``auth_credential_encrypted`` field the static resolver already uses.
+
+    Shapes:
+        bearer  -> ``<auth_header_name or Authorization>: Bearer <credential>``
+        api_key -> ``<auth_header_name or X-API-Key>: <credential>``
+
+    The caller MUST validate the exact destination (SSRF/URL guard) before
+    calling this, so a refused target never gets a decrypted value. This
+    function performs no destination check of its own.
+
+    Args:
+        server_info: A server record carrying ``auth_scheme``,
+            ``auth_credential_encrypted`` and optionally ``auth_header_name``.
+
+    Returns:
+        ``(header_name, header_value)`` for a usable static credential, else
+        None. None covers: no server, ``auth_scheme`` not bearer/api_key (e.g.
+        oauth or none), no ciphertext, or a failed decryption (fail closed --
+        withhold rather than send a wrong/empty credential).
+    """
+    if not server_info:
+        return None
+
+    auth_scheme = server_info.get("auth_scheme", "none")
+    encrypted_credential = server_info.get("auth_credential_encrypted")
+    if auth_scheme not in ("bearer", "api_key") or not encrypted_credential:
+        return None
+
+    from ..utils.credential_encryption import decrypt_credential
+
+    credential = decrypt_credential(encrypted_credential)
+    if not credential:
+        logger.warning(
+            f"MCP credential decryption failed service={server_info.get('service_path') or server_info.get('path') or 'unknown'}",
+        )
+        return None
+
+    if auth_scheme == "bearer":
+        # ``or`` not a dict default: a stored record may carry the key with a
+        # None value, which a default would pass through as a header name.
+        header_name = server_info.get("auth_header_name") or "Authorization"
+        logger.debug("Added bearer auth header to MCP request")
+        return header_name, f"Bearer {credential}"
+
+    header_name = server_info.get("auth_header_name") or "X-API-Key"
+    logger.debug(f"Added API-key header name={header_name} to MCP request")
+    return header_name, credential
+
+
 def _build_headers_for_server(
     server_info: dict | None = None,
     destination_url: str | None = None,
@@ -574,25 +632,13 @@ def _build_headers_for_server(
         headers["Authorization"] = f"Bearer {resolved_bearer}"
         logger.debug("Added resolved OAuth bearer header to MCP request")
         return headers
-    auth_scheme = server_info.get("auth_scheme", "none")
-    encrypted_credential = server_info.get("auth_credential_encrypted")
-    if auth_scheme != "none" and encrypted_credential:
-        from ..utils.credential_encryption import decrypt_credential
 
-        credential = decrypt_credential(encrypted_credential)
-        if credential:
-            if auth_scheme == "bearer":
-                header_name = server_info.get("auth_header_name", "Authorization")
-                headers[header_name] = f"Bearer {credential}"
-                logger.debug("Added bearer auth header to MCP request")
-            elif auth_scheme == "api_key":
-                header_name = server_info.get("auth_header_name", "X-API-Key")
-                headers[header_name] = credential
-                logger.debug(f"Added API-key header name={header_name} to MCP request")
-        else:
-            logger.warning(
-                f"MCP credential decryption failed service={server_info.get('service_path') or server_info.get('path') or 'unknown'}",
-            )
+    # Static bearer/api_key, from the one shared builder. The destination was
+    # already validated above, so this is safe to decrypt here.
+    static_auth = static_auth_header(server_info)
+    if static_auth is not None:
+        header_name, header_value = static_auth
+        headers[header_name] = header_value
     return headers
 
 

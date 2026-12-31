@@ -10680,6 +10680,10 @@ async def _mcp_proxy_hop(
     # cross-resource "Protected resource ... does not match expected ..." error).
     # We drop the foreign header on this path (see the 401 handling below).
     egress_token_injected = False
+    # Every form of a shared static credential injected on this request, so an
+    # upstream that echoes it back cannot hand it to the MCP client. Empty for
+    # the per-user vault/OBO/basic paths (their contracts predate this).
+    static_credential_echo_forms: tuple[bytes, ...] = ()
 
     # Whether this request calls the server's synthetic connect tool (issue
     # #1860). The consent path words its reply for it, and the check before
@@ -10907,6 +10911,25 @@ async def _mcp_proxy_hop(
                     and k.lower() != inject_header.lower()
                 }
                 forward_headers[inject_header] = vend["basic_value"]
+                egress_token_injected = True
+            elif vend and vend.get("mode") == "server_static" and vend.get("static_value"):
+                # Shared server-level bearer/api_key: the registry vended the
+                # server's ONE operator credential (header name + complete
+                # value) only after authorizing the forwarded body and the exact
+                # destination. Strip the caller's own gateway credentials and
+                # any client-supplied copy of the injected header, then inject
+                # the shared value. It never reaches the MCP client.
+                inject_header = vend.get("static_header_name") or "Authorization"
+                forward_headers = {
+                    k: v
+                    for k, v in forward_headers.items()
+                    if k.lower() not in _EGRESS_STRIP_HEADERS
+                    and k.lower() != inject_header.lower()
+                }
+                forward_headers[inject_header] = vend["static_value"]
+                static_credential_echo_forms = secret_forms(
+                    *header_value_secrets(vend["static_value"])
+                )
                 egress_token_injected = True
             elif vend and vend.get("access_token"):
                 # Token is vaulted (consent done): strip the user's gateway
@@ -11195,6 +11218,12 @@ async def _mcp_proxy_hop(
     finally:
         mcp_trace.upstream_finished()
 
+    # A backend may echo the injected shared credential (some APIs put the key in
+    # links or an error body). Remove every form before anything else sees the
+    # body, so the MCP client never receives a credential it did not supply.
+    if static_credential_echo_forms:
+        body_bytes = redact(body_bytes, static_credential_echo_forms)
+
     is_sse_response = _is_sse_content_type(content_type)
     should_filter = _should_filter_tools_list(
         filter_enabled=filter_enabled,
@@ -11210,6 +11239,10 @@ async def _mcp_proxy_hop(
     # allowlist itself is the auditable enforcement point -- adding to
     # it requires a security review (see comment on the constant).
     response_headers = _select_forwarded_response_headers(upstream_headers)
+    if static_credential_echo_forms:
+        response_headers = _redact_generic_response_headers(
+            response_headers, static_credential_echo_forms
+        )
 
     # Egress trust boundary: when we injected a vaulted egress token and the
     # upstream still 401s, the token is bad/insufficient (e.g. a Slack bot token
