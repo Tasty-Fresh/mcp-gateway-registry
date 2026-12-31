@@ -34,6 +34,7 @@ export interface ServerEditForm {
   auth_scheme: AuthScheme;
   auth_credential: string;
   auth_header_name: string;
+  approve_destination: boolean;
   // Backend OAuth (client_credentials) config, used when auth_scheme === 'oauth'.
   // The registry acquires a token from these and injects it on health/tool-list.
   oauth_token_url: string;
@@ -294,6 +295,7 @@ const ServerEditModal: React.FC<ServerEditModalProps> = ({
           {/* Backend Authentication — only meaningful for remote servers.
               Local servers handle auth via env vars on the user's machine. */}
           {form.deployment === 'remote' && (
+            <>
             <AuthSchemeFields
               scheme={form.auth_scheme}
               credential={form.auth_credential}
@@ -322,6 +324,16 @@ const ServerEditModal: React.FC<ServerEditModalProps> = ({
                 setForm((prev) => ({ ...prev, auth_header_name: v }))
               }
             />
+            <label className="flex items-center gap-2 text-xs text-fg-muted mt-2">
+              <input
+                type="checkbox"
+                className={CHECKBOX}
+                checked={form.approve_destination}
+                onChange={(e) => setForm((prev) => ({ ...prev, approve_destination: e.target.checked }))}
+              />
+              Approve this exact private/internal destination (administrator)
+            </label>
+            </>
           )}
 
           {/* Backend OAuth 2.0 (client_credentials) config — shown when the scheme

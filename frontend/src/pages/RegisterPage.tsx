@@ -98,6 +98,7 @@ interface ServerFormData {
   auth_scheme: AuthScheme;
   auth_credential: string;
   auth_header_name: string;
+  approve_destination: boolean;
   oauth_token_url: string;
   oauth_client_id: string;
   oauth_client_secret: string;
@@ -181,6 +182,7 @@ const initialServerForm: ServerFormData = {
   auth_scheme: 'none',
   auth_credential: '',
   auth_header_name: 'X-API-Key',
+  approve_destination: false,
   oauth_token_url: '',
   oauth_client_id: '',
   oauth_client_secret: '',
@@ -654,6 +656,9 @@ const RegisterPage: React.FC = () => {
           }
           if (serverForm.auth_scheme === 'api_key' && serverForm.auth_header_name) {
             formData.append('auth_header_name', serverForm.auth_header_name);
+          }
+          if (serverForm.approve_destination) {
+            formData.append('approve_destination', 'true');
           }
         }
       }

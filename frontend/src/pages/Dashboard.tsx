@@ -318,6 +318,7 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
     auth_scheme: 'none',
     auth_credential: '',
     auth_header_name: 'X-API-Key',
+    approve_destination: false,
     // Backend OAuth (client_credentials) config (auth_scheme === 'oauth').
     oauth_token_url: '',
     oauth_client_id: '',
@@ -1374,6 +1375,7 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
         metadata: serverDetails.metadata ? JSON.stringify(serverDetails.metadata, null, 2) : '',
         auth_scheme: toAuthScheme(serverDetails.auth_scheme),
         auth_credential: '',
+        approve_destination: false,
         auth_header_name: serverDetails.auth_header_name || 'X-API-Key',
         oauth_token_url: serverDetails.backend_oauth?.token_url || '',
         oauth_client_id: serverDetails.backend_oauth?.client_id || '',
@@ -1635,6 +1637,9 @@ const Dashboard: React.FC<DashboardProps> = ({ activeFilter = 'all', setActiveFi
           }
           if (editForm.auth_scheme === 'api_key' && editForm.auth_header_name) {
             params.append('auth_header_name', editForm.auth_header_name);
+          }
+          if (editForm.approve_destination) {
+            params.append('approve_destination', 'true');
           }
         } else {
           params.append('auth_scheme', 'none');
