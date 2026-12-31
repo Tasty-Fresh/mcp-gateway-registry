@@ -154,6 +154,9 @@ class ServerUpdateRequest(BaseModel):
     visibility: str = "public"
     allowed_groups: list[str] | None = None
     status: str | None = None
+    # Admin-only request to approve the exact current outbound destination.
+    # Never persisted: the service computes and stores the immutable record.
+    approve_destination: bool | None = None
 
     # Provider/lineage
     provider: AgentProvider | None = None  # structured; persisted via .model_dump()
@@ -249,6 +252,8 @@ class ServerCardPatch(BaseModel):
     metadata: dict[str, Any] | None = None
     visibility: str | None = None
     allowed_groups: list[str] | None = None
+    # Admin-only request to approve the exact current outbound destination.
+    approve_destination: bool | None = None
     status: str | None = None
     provider: AgentProvider | None = None  # structured; persisted via .model_dump()
     source_created_at: str | None = None

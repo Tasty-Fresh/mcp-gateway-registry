@@ -2115,6 +2115,7 @@ async def register_service(
     local_runtime: Annotated[str | None, Form()] = None,
     oauth_client_id: Annotated[str | None, Form()] = None,
     append_mcp_path: Annotated[bool | None, Form()] = None,
+    approve_destination: Annotated[bool, Form()] = False,
     user_context: Annotated[dict, Depends(enhanced_auth)] = None,
     _csrf: Annotated[None, Depends(verify_csrf_token_flexible)] = None,
 ):
@@ -2170,6 +2171,12 @@ async def register_service(
                 detail="You do not have permission to register new services",
             )
 
+    if approve_destination and not user_context.get("is_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Destination approval requires admin privileges",
+        )
+
     logger.info(
         f"Service registration request from user '{user_context['username']}' "
         f"(deployment={deployment})"
@@ -2222,6 +2229,7 @@ async def register_service(
         "server_name": name,
         "description": description,
         "path": path,
+        "approve_destination": approve_destination,
         "tags": tag_list,
         "num_tools": num_tools,
         "license": license_str,
@@ -2362,7 +2370,19 @@ async def register_service(
             logger.warning(f"Invalid source_updated_at format: {source_updated_at}")
 
     # Register the server (or new version if path exists with different version)
-    result = await server_service.register_server(server_entry)
+    result = await server_service.register_server(
+        server_entry, approval_actor=user_context
+    )
+    approval_audit = _destination_approval_audit(server_entry.get("destination_approval"))
+    if approval_audit:
+        set_audit_action(
+            request,
+            "create",
+            "server",
+            resource_id=path,
+            description=f"Register server {name} with destination approval",
+            metadata={"destination_approval": approval_audit},
+        )
 
     if not result["success"]:
         # Check if it's a version conflict (same path, same version)
@@ -4718,6 +4738,21 @@ async def generate_user_token(
         raise HTTPException(status_code=500, detail="Internal error generating token")
 
 
+def _destination_approval_audit(approval: object) -> dict[str, Any] | None:
+    """Return non-secret audit dimensions for a destination approval."""
+    if not isinstance(approval, dict):
+        return None
+    return {
+        "granted": True,
+        "scheme": approval.get("scheme"),
+        "host": approval.get("host"),
+        "port": approval.get("port"),
+        "approved_by": approval.get("approved_by"),
+        "approved_at": approval.get("approved_at"),
+        "source": approval.get("source"),
+    }
+
+
 # ============================================================================
 # NEW API: /api/servers/* endpoints with JWT Bearer Token Authentication
 # ============================================================================
@@ -4775,6 +4810,7 @@ async def register_service_api(
     allowed_groups: Annotated[str | None, Form()] = None,
     oauth_client_id: Annotated[str | None, Form()] = None,
     append_mcp_path: Annotated[bool | None, Form()] = None,
+    approve_destination: Annotated[bool, Form()] = False,
     _csrf: Annotated[None, Depends(verify_csrf_token_flexible)] = None,
 ):
     """Register a service via JWT Bearer Token authentication (External API).
@@ -4888,6 +4924,13 @@ async def register_service_api(
                 detail="You do not have permission to register new services",
             )
 
+    # Destination approval is an admin capability, never a registrant one.
+    if approve_destination and not user_context.get("is_admin"):
+        raise HTTPException(
+            status_code=fastapi_status.HTTP_403_FORBIDDEN,
+            detail="Destination approval requires admin privileges",
+        )
+
     logger.info(
         f"API register service request from user '{user_context.get('username')}' "
         f"for service '{name}' (deployment={deployment})"
@@ -4982,6 +5025,7 @@ async def register_service_api(
         "server_name": name,
         "description": description,
         "path": path,
+        "approve_destination": approve_destination,
         "tags": tag_list,
         "num_tools": len(tool_list) if tool_list else num_tools,
         "license": license_str,
@@ -5204,12 +5248,29 @@ async def register_service_api(
             logger.info(
                 f"Overwriting existing server at path {path} by user {user_context.get('username')}"
             )
-            success = await server_service.update_server(path, server_entry)
+            success = await server_service.update_server(
+                path, server_entry, approval_actor=user_context
+            )
             is_new_version = False
         else:
-            result = await server_service.register_server(server_entry)
+            result = await server_service.register_server(
+                server_entry, approval_actor=user_context
+            )
             success = result["success"]
             is_new_version = result.get("is_new_version", False)
+
+        approval_audit = _destination_approval_audit(
+            server_entry.get("destination_approval")
+        )
+        if approval_audit:
+            set_audit_action(
+                request,
+                "create",
+                "server",
+                resource_id=path,
+                description=f"Register server {name} with destination approval",
+                metadata={"destination_approval": approval_audit},
+            )
 
         if not success:
             logger.error(
@@ -7681,6 +7742,12 @@ async def update_server_endpoint(
         user_context,
     )
 
+    if body.approve_destination and not user_context.get("is_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Destination approval requires admin privileges",
+        )
+
     if (
         not user_context.get("is_admin")
         and existing.get("registered_by") != user_context["username"]
@@ -7750,6 +7817,7 @@ async def update_server_endpoint(
         path,
         merged,
         expected_updated_at=(existing.get("updated_at") if client_ts is not None else None),
+        approval_actor=user_context,
     )
     if not success:
         if client_ts is not None:
@@ -7760,6 +7828,17 @@ async def update_server_endpoint(
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"detail": "Failed to save server"},
+        )
+
+    approval_audit = _destination_approval_audit(merged.get("destination_approval"))
+    if approval_audit:
+        set_audit_action(
+            http_request,
+            "update",
+            "server",
+            resource_id=path,
+            description=f"Update server {existing.get('server_name', path)} with destination approval",
+            metadata={"destination_approval": approval_audit},
         )
 
     if existing.get("deployment") != "local" and existing.get("proxy_pass_url") != merged.get(
@@ -7866,6 +7945,12 @@ async def patch_server_endpoint(
         user_context,
     )
 
+    if patch_body.approve_destination and not user_context.get("is_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Destination approval requires admin privileges",
+        )
+
     if (
         not user_context.get("is_admin")
         and existing.get("registered_by") != user_context["username"]
@@ -7945,6 +8030,7 @@ async def patch_server_endpoint(
         merged,
         updated_fields=patch_fields,
         expected_updated_at=(existing.get("updated_at") if client_ts is not None else None),
+        approval_actor=user_context,
     )
     if not success:
         if client_ts is not None:
@@ -7955,6 +8041,17 @@ async def patch_server_endpoint(
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"detail": "Failed to save server"},
+        )
+
+    approval_audit = _destination_approval_audit(merged.get("destination_approval"))
+    if approval_audit:
+        set_audit_action(
+            http_request,
+            "update",
+            "server",
+            resource_id=path,
+            description=f"Patch server {existing.get('server_name', path)} with destination approval",
+            metadata={"destination_approval": approval_audit},
         )
 
     if (

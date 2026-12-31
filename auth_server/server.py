@@ -10446,6 +10446,30 @@ async def _authorize_forwarded_mcp_body(
     )
 
 
+async def _destination_approval_for_server(server_path: str) -> dict | None:
+    """Read the server's immutable destination approval, if any.
+
+    The signed hop token binds the upstream URL; the approval is read from the
+    same record so a direct or virtual hop uses the exact admin-approved
+    destination without a global allowlist change. A read failure is treated as
+    no approval (fail closed) -- the hop then falls back to the static allowlist.
+    """
+    try:
+        repo = get_server_repository()
+        for candidate in ("/" + server_path.strip("/"), "/" + server_path.strip("/") + "/"):
+            record = await repo.get(candidate)
+            if record:
+                approval = record.get("destination_approval")
+                return approval if isinstance(approval, dict) else None
+    except Exception as exc:  # noqa: BLE001 - fail closed, never fail the hop open
+        logger.warning(
+            "mcp_proxy: could not read destination approval for %s: %s",
+            server_path,
+            type(exc).__name__,
+        )
+    return None
+
+
 def _egress_upstream_profile(
     registered_server: str,
     signed_upstream_url: str,
@@ -11090,8 +11114,12 @@ async def _mcp_proxy_hop(
                 registered_server, claims["upstream_url"], EGRESS_UPSTREAM_PROFILE
             )
         else:
+            approval = await _destination_approval_for_server(registered_server)
             upstream_profile = proxy_profile_for_mcp_hop(
-                registered_server, claims["upstream_url"], upstream_url
+                registered_server,
+                claims["upstream_url"],
+                upstream_url,
+                approved_destination=approval,
             )
         # Pooled (keep-alive reuse). The pooled client is process-lived and must
         # NOT be closed per request. Timeout is passed per-request.

@@ -218,6 +218,26 @@ class TestEncryptCredentialInServerDict:
         assert PLAINTEXT_FIELD not in result
         assert ENCRYPTED_FIELD not in result
 
+    def test_strip_credentials_removes_destination_approval(self):
+        """Destination approval is server-managed and never returned to callers."""
+        server_dict = {
+            "path": "/internal",
+            "destination_approval": {
+                "version": 1,
+                "scheme": "http",
+                "host": "10.99.0.10",
+                "port": 9001,
+                "resolved_ips": ["10.99.0.10"],
+                "approved_by": "lab-admin",
+                "approved_at": "2026-01-01T00:00:00Z",
+            },
+        }
+        result = strip_credentials_from_dict(server_dict)
+        assert "destination_approval" not in result
+        assert result["path"] == "/internal"
+        # Input is untouched (projection, not mutation).
+        assert "destination_approval" in server_dict
+
 
 class TestStripCredentialsFromDict:
     """Tests for strip_credentials_from_dict."""

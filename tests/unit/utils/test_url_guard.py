@@ -38,7 +38,7 @@ def _clear_allowlist_caches():
 def _resolve_to(*ips: str):
     """getaddrinfo stub resolving any host to the given IP(s)."""
 
-    def _stub(host, port, **kw):
+    def _stub(host, port, *args, **kw):
         return [(2, 1, 6, "", (ip, port)) for ip in ips]
 
     return _stub
@@ -1135,3 +1135,144 @@ class TestProxyProfilePrivateTargetToggle:
                     profile=url_guard.PROXY_PROFILE,
                     resolve=False,
                 )
+
+
+class TestDestinationApproval:
+    """Registration-scoped exact destination approval."""
+
+    async def _approval(self, url="http://10.99.0.10:9001/mcp", actor=None):
+        return await url_guard.create_destination_approval(
+            url,
+            actor=actor or {"username": "lab-admin", "is_admin": True},
+            source="registration",
+        )
+
+    @pytest.mark.asyncio
+    async def test_private_literal_approval_round_trip(self):
+        approval = await self._approval()
+        assert approval["scheme"] == "http"
+        assert approval["host"] == "10.99.0.10"
+        assert approval["port"] == 9001
+        assert approval["resolved_ips"] == ["10.99.0.10"]
+        assert approval["approved_by"] == "lab-admin"
+        assert approval["source"] == "registration"
+
+        profile = url_guard.replace(
+            url_guard.PROXY_PROFILE, approved_destination=approval
+        )
+        with patch.object(url_guard, "settings", _settings()):
+            assert url_guard.validate_url(
+                "http://10.99.0.10:9001/mcp",
+                profile=profile,
+                resolve=False,
+            ) == ["10.99.0.10"]
+
+    @pytest.mark.asyncio
+    async def test_hostname_approval_pins_snapshot(self):
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+        ):
+            approval = await self._approval("http://internal.example:9001/mcp")
+        assert approval["resolved_ips"] == ["10.99.0.10"]
+
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+        ):
+            assert url_guard.validate_approved_destination(
+                "http://internal.example:9001/mcp", approval
+            ) == ["10.99.0.10"]
+
+        # A new private answer outside the approval snapshot fails closed.
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.11")
+        ):
+            with pytest.raises(UrlValidationError, match="outside the approved destination"):
+                url_guard.validate_approved_destination(
+                    "http://internal.example:9001/mcp", approval
+                )
+
+    @pytest.mark.asyncio
+    async def test_approval_rejects_metadata_linklocal_loopback(self):
+        for url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/mcp",
+            "http://127.0.0.1:9001/mcp",
+            "http://0.0.0.0:9001/mcp",
+        ):
+            with pytest.raises(UrlValidationError):
+                await self._approval(url)
+
+    @pytest.mark.asyncio
+    async def test_approval_matches_only_exact_destination(self):
+        approval = await self._approval()
+        for url in (
+            "https://10.99.0.10:9001/mcp",
+            "http://10.99.0.11:9001/mcp",
+            "http://10.99.0.10:9002/mcp",
+        ):
+            with pytest.raises(UrlValidationError, match="approved destination"):
+                url_guard.validate_approved_destination(url, approval, resolve=False)
+
+    @pytest.mark.asyncio
+    async def test_without_approval_private_literal_stays_blocked(self):
+        with patch.object(url_guard, "settings", _settings()):
+            with pytest.raises(UrlValidationError):
+                url_guard.validate_url(
+                    "http://10.99.0.10:9001/mcp",
+                    profile=url_guard.PROXY_PROFILE,
+                    resolve=False,
+                )
+
+    @pytest.mark.asyncio
+    async def test_static_allowlist_still_works(self):
+        allow = _settings(ssrf_allowed_hosts="internal.example")
+        with patch.object(url_guard, "settings", allow):
+            with patch.object(
+                url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+            ):
+                assert url_guard.validate_url(
+                    "http://internal.example:9001/mcp",
+                    profile=url_guard.PROXY_PROFILE,
+                ) == ["10.99.0.10"]
+
+    @pytest.mark.asyncio
+    async def test_pinned_transport_uses_approval_snapshot(self):
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+        ):
+            approval = await self._approval("http://internal.example:9001/mcp")
+        profile = url_guard.replace(
+            url_guard.PROXY_PROFILE, approved_destination=approval
+        )
+        transport = url_guard.GuardedAsyncTransport(guard_profile=profile)
+        request = httpx.Request("GET", "http://internal.example:9001/mcp")
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+        ):
+            pinned = transport._pin_request(request)
+        assert pinned.url.host == "10.99.0.10"
+        assert pinned.headers["Host"] == "internal.example:9001"
+
+    @pytest.mark.asyncio
+    async def test_pinned_transport_rejects_rebinding_after_approval(self):
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("10.99.0.10")
+        ):
+            approval = await self._approval("http://internal.example:9001/mcp")
+        profile = url_guard.replace(
+            url_guard.PROXY_PROFILE, approved_destination=approval
+        )
+        transport = url_guard.GuardedAsyncTransport(guard_profile=profile)
+        request = httpx.Request("GET", "http://internal.example:9001/mcp")
+        with patch.object(
+            url_guard.socket, "getaddrinfo", _resolve_to("169.254.169.254")
+        ):
+            with pytest.raises(UrlValidationError):
+                transport._pin_request(request)
+
+    @pytest.mark.asyncio
+    async def test_approval_pool_keys_are_destination_specific(self):
+        a = await self._approval("http://10.99.0.10:9001/mcp")
+        b = await self._approval("http://10.99.0.11:9001/mcp")
+        assert url_guard.approval_pool_key(a) != url_guard.approval_pool_key(b)
+        assert url_guard.approval_pool_key(None) == ""

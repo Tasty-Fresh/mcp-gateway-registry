@@ -113,7 +113,13 @@ def _mcp_guard_profile(
     identity = server_info or {}
     entity_path = identity.get("path") or identity.get("service_path")
     registered_target = identity.get("proxy_pass_url")
-    return proxy_profile_for_entity_target("mcp_server", entity_path, registered_target, url)
+    return proxy_profile_for_entity_target(
+        "mcp_server",
+        entity_path,
+        registered_target,
+        url,
+        approved_destination=identity.get("destination_approval"),
+    )
 
 
 def _assert_mcp_url_fetchable(

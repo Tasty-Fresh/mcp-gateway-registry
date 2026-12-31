@@ -15,6 +15,8 @@ from ..utils.credential_encryption import (
 )
 from ..utils.path_utils import make_version_id
 from ..utils.url_guard import (
+    DESTINATION_APPROVAL_FIELD,
+    create_destination_approval,
     proxy_profile_for_entity_target,
     validate_proxy_pass_url,
     validate_server_path,
@@ -38,6 +40,7 @@ def _validate_endpoint_fields(
     *,
     server_path: str | None,
     registered_target_url: str | None,
+    approved_destination: object | None = None,
 ) -> None:
     """Validate optional endpoint overrides against the registered target.
 
@@ -51,13 +54,18 @@ def _validate_endpoint_fields(
         if not value:
             continue
         profile = proxy_profile_for_entity_target(
-            "mcp_server", server_path, registered_target_url, value
+            "mcp_server",
+            server_path,
+            registered_target_url,
+            value,
+            approved_destination=approved_destination,
         )
         validate_url(
             value,
             profile=profile,
             reject_nginx_metacharacters=True,
             resolve=False,
+            approved_destination=approved_destination,
         )
 
 
@@ -174,6 +182,7 @@ class ServerService:
         self,
         server_info: dict[str, Any],
         is_version_registration: bool = False,
+        approval_actor: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Register a new server or a new version of an existing server.
@@ -194,6 +203,26 @@ class ServerService:
         _warn_if_sse_only(server_info)
         _sync_mcp_app_count(server_info, None)
 
+        # Destination approval is server-managed and immutable. A caller can
+        # only request a FRESH approval of the exact registered target with
+        # approve_destination=true, and only an admin may do so. A raw
+        # destination_approval object in the payload is always discarded: it is
+        # never accepted from the wire, so a consumer cannot forge actor/time or
+        # widen the approved destination.
+        approve_requested = bool(server_info.pop("approve_destination", False))
+        server_info.pop(DESTINATION_APPROVAL_FIELD, None)
+        if approve_requested:
+            if not approval_actor or not approval_actor.get("is_admin"):
+                raise PermissionError("Destination approval requires admin privileges")
+            if not server_info.get("proxy_pass_url"):
+                raise ValueError("Destination approval requires a remote proxy_pass_url")
+            server_info[DESTINATION_APPROVAL_FIELD] = await create_destination_approval(
+                server_info["proxy_pass_url"],
+                actor=approval_actor,
+                source="registration",
+            )
+        approval = server_info.get(DESTINATION_APPROVAL_FIELD)
+
         # Fail-closed URL validation on every registration path (dashboard/API,
         # internal register, CLI, federation import) before anything is
         # persisted. Rejects non-http(s) schemes, nginx metacharacters, and
@@ -201,14 +230,21 @@ class ServerService:
         # target). Raises UrlValidationError -> HTTP 400.
         proxy_pass_url = server_info.get("proxy_pass_url")
         if proxy_pass_url:
-            validate_proxy_pass_url(proxy_pass_url, server_path=path)
+            validate_proxy_pass_url(
+                proxy_pass_url,
+                server_path=path,
+                approved_destination=approval,
+            )
         # Only the OpenAPI MCP server service may create a record that points at
         # the openapi-mcp container (issue #2022).
         check_openapi_ownership(server_info)
 
         # Alternate endpoints are bound to the registered target identity.
         _validate_endpoint_fields(
-            server_info, server_path=path, registered_target_url=proxy_pass_url
+            server_info,
+            server_path=path,
+            registered_target_url=proxy_pass_url,
+            approved_destination=approval,
         )
 
         # The path is interpolated into nginx location directives; reject any
@@ -238,6 +274,7 @@ class ServerService:
                         mcp_endpoint=server_info.get("mcp_endpoint"),
                         status=server_info.get("status", "stable"),
                         is_default=False,
+                        approved_destination=server_info.get(DESTINATION_APPROVAL_FIELD),
                     )
                     return {
                         "success": True,
@@ -401,6 +438,7 @@ class ServerService:
         *,
         updated_fields: list[str] | None = None,
         expected_updated_at: str | None = None,
+        approval_actor: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing server.
 
@@ -428,7 +466,13 @@ class ServerService:
             helper that returns the names it wrote (see
             ``clear_upstream_headers_on_repoint``) over restating them here.
         """
+        # Approval is not a caller-writable field. Pop it before the scoped-field
+        # filter so a raw object can never be persisted, then decide below from
+        # the stored record and the effective target.
+        approve_requested = bool(server_info.pop("approve_destination", False))
+        server_info.pop(DESTINATION_APPROVAL_FIELD, None)
         if updated_fields is not None:
+            updated_fields = [f for f in updated_fields if f != "approve_destination"]
             # A caller snapshot may contain stale context. Only selected fields
             # can trigger derived writes; read target context from storage below.
             selected_fields = set(updated_fields)
@@ -436,6 +480,64 @@ class ServerService:
                 key: value for key, value in server_info.items() if key in selected_fields
             }
         updated_fields = _sync_mcp_app_count(server_info, updated_fields)
+
+        # Registration-scoped destination approval. The stored approval is
+        # immutable unless the outbound target changes: a repoint clears it, and
+        # the same write may carry a fresh admin approval for the new target.
+        # A non-admin may never set approve_destination, even when they own the
+        # server. Do this BEFORE URL validation so a private target approved in
+        # the same write passes the guard.
+        from ..schemas.proxy_mixin import OUTBOUND_URL_FIELDS, outbound_target_changed
+
+        # Approval only needs storage when the request may change the target or
+        # carry an approval. A metadata/tags write keeps the historical
+        # no-extra-read contract (and its test).
+        needs_stored = approve_requested or any(
+            field in server_info for field in OUTBOUND_URL_FIELDS
+        )
+        stored_raw = await self._repo.get(path) if needs_stored else None
+        stored = dict(stored_raw) if isinstance(stored_raw, dict) else {}
+        merged_for_approval = {**stored, **server_info}
+        target_changed = bool(stored) and outbound_target_changed(stored, merged_for_approval)
+        approval_changed = False
+        if target_changed:
+            if DESTINATION_APPROVAL_FIELD in stored:
+                server_info[DESTINATION_APPROVAL_FIELD] = None
+                approval_changed = True
+            if approve_requested:
+                if not approval_actor or not approval_actor.get("is_admin"):
+                    raise PermissionError("Destination approval requires admin privileges")
+                effective_target = (
+                    merged_for_approval.get("proxy_pass_url")
+                    or merged_for_approval.get("mcp_endpoint")
+                )
+                if not effective_target:
+                    raise ValueError("Destination approval requires a remote target URL")
+                server_info[DESTINATION_APPROVAL_FIELD] = await create_destination_approval(
+                    effective_target,
+                    actor=approval_actor,
+                    source="update",
+                )
+                approval_changed = True
+        elif approve_requested:
+            if not approval_actor or not approval_actor.get("is_admin"):
+                raise PermissionError("Destination approval requires admin privileges")
+            effective_target = (
+                merged_for_approval.get("proxy_pass_url")
+                or merged_for_approval.get("mcp_endpoint")
+            )
+            if not effective_target:
+                raise ValueError("Destination approval requires a remote target URL")
+            if not stored.get(DESTINATION_APPROVAL_FIELD):
+                server_info[DESTINATION_APPROVAL_FIELD] = await create_destination_approval(
+                    effective_target,
+                    actor=approval_actor,
+                    source="update",
+                )
+                approval_changed = True
+        if approval_changed and updated_fields is not None:
+            updated_fields = [*updated_fields, DESTINATION_APPROVAL_FIELD]
+
         # Validate the merged target state whenever a target-bearing field is
         # edited. This prevents an existing built-in registration from lending
         # its privileged profile to a different mcp_endpoint/sse_endpoint.
@@ -444,18 +546,22 @@ class ServerService:
         # while repointing the target, must both be refused (issue #2022).
         target_fields = ("proxy_pass_url", "mcp_endpoint", "sse_endpoint", "metadata")
         if any(field in server_info for field in target_fields):
-            existing = await self._repo.get(path)
-            merged = dict(existing or {})
-            merged.update(server_info)
+            merged = {**stored, **server_info}
             registered_target = merged.get("proxy_pass_url")
             if registered_target:
-                validate_proxy_pass_url(registered_target, server_path=path)
+                validate_proxy_pass_url(
+                    registered_target,
+                    server_path=path,
+                    approved_destination=merged.get(DESTINATION_APPROVAL_FIELD),
+                )
             check_openapi_ownership(merged)
             _validate_endpoint_fields(
                 merged,
                 server_path=path,
                 registered_target_url=registered_target,
+                approved_destination=merged.get(DESTINATION_APPROVAL_FIELD),
             )
+
         # Gateway-proxy SSRF layer 2 on the MERGED state. This is the single choke
         # point for every server-update call site (PATCH, version swap, etc.), so
         # a hostname proxy target that resolves to a metadata/private IP is rejected
@@ -1141,6 +1247,7 @@ class ServerService:
         status: str = "stable",
         is_default: bool = False,
         mcp_endpoint: str | None = None,
+        approved_destination: object | None = None,
     ) -> bool:
         """
         Add a new version to an existing server.
@@ -1165,7 +1272,11 @@ class ServerService:
         """
         # Fail-closed URL validation before persisting a new version's backend.
         if proxy_pass_url:
-            validate_proxy_pass_url(proxy_pass_url, server_path=path)
+            validate_proxy_pass_url(
+                proxy_pass_url,
+                server_path=path,
+                approved_destination=approved_destination,
+            )
 
         # Get active server document
         active_server = await self._repo.get(path)
@@ -1212,6 +1323,8 @@ class ServerService:
             "supported_transports": active_server.get("supported_transports", []),
             "is_enabled": active_server.get("is_enabled", False),
         }
+        if approved_destination is not None:
+            new_version_doc["destination_approval"] = approved_destination
 
         # Create the new version document
         result = await self._repo.create(new_version_doc)

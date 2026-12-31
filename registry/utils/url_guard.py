@@ -148,16 +148,19 @@ loopback and link-local destinations. See ``docs/forward-proxy-egress.md``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.cookiejar
 import ipaddress
+import json
 import logging
 import os
 import re
 import socket
 import ssl
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse, urlsplit, urlunsplit
@@ -390,6 +393,8 @@ def _ip_denial_reason(
     allow_private: bool,
     allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
     reserved_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+    *,
+    allow_loopback: bool = True,
 ) -> str | None:
     """Return a denial reason if ``ip`` is an unsafe egress target.
 
@@ -421,6 +426,8 @@ def _ip_denial_reason(
 
     # IPv6 loopback is also classified as reserved, so handle it first.
     if ip.is_loopback:
+        if not allow_loopback:
+            return "loopback"
         return None if allow_private or explicitly_allowed else "loopback"
     if ip.is_reserved:
         return None if _operator_may_admit_reserved(ip, reserved_cidrs) else "reserved"
@@ -1499,6 +1506,11 @@ class _Profile:
     # header to the proxy in cleartext. A field rather than a check against
     # profile names, so a future profile has to make an explicit choice.
     credential_bearing: bool = False
+    # Immutable registration-scoped approval for one exact scheme/host/port and
+    # the resolver answers captured when an admin approved it. Only the record's
+    # own approval is ever attached (never a caller-supplied value), and it is
+    # consulted only for that exact destination. None for every ordinary profile.
+    approved_destination: Mapping[str, object] | None = None
 
 
 SKILL_PROFILE = _Profile(name="skill", allowlist_factory=_skill_allowlist)
@@ -1559,6 +1571,7 @@ def proxy_profile_for_entity_target(
     entity_path: str | None,
     registered_target_url: str | None,
     outbound_url: str | None = None,
+    approved_destination: object | None = None,
 ) -> _Profile:
     """Select trust using the registered identity and exact outbound identity.
 
@@ -1570,6 +1583,9 @@ def proxy_profile_for_entity_target(
     if is_builtin_openapi_mcp_target(entity_type, entity_path, registered_target_url):
         return _select_openapi_mcp_profile(registered_target_url, outbound_url)
     if not is_builtin_airegistry_tools_target(entity_type, entity_path, registered_target_url):
+        approval = _normalize_approval(approved_destination)
+        if approval is not None:
+            return replace(PROXY_PROFILE, approved_destination=approval)
         return PROXY_PROFILE
 
     candidate = outbound_url or registered_target_url
@@ -1586,6 +1602,7 @@ def proxy_profile_for_mcp_hop(
     server_path: str,
     signed_upstream_url: str,
     outbound_url: str,
+    approved_destination: object | None = None,
 ) -> _Profile:
     """Select the profile for the auth server's hop to a registered MCP backend.
 
@@ -1615,7 +1632,11 @@ def proxy_profile_for_mcp_hop(
     if is_builtin_airegistry_tools_outbound_url(signed_upstream_url):
         registered_target = _BUILTIN_AIREGISTRY_TOOLS_TARGET
     return proxy_profile_for_entity_target(
-        "mcp_server", server_path, registered_target, outbound_url
+        "mcp_server",
+        server_path,
+        registered_target,
+        outbound_url,
+        approved_destination=approved_destination,
     )
 
 
@@ -1625,6 +1646,7 @@ def _is_blocked_ip(
     *,
     trusted_hostname: bool = False,
     allow_private: bool = False,
+    allow_loopback: bool = True,
 ) -> bool:
     """Return True if an IP must not be the target of a server-side fetch.
 
@@ -1654,6 +1676,7 @@ def _is_blocked_ip(
             # Only the operator's own CIDRs may admit a reserved address (#2018),
             # never the /32 added above for a trusted hostname.
             reserved_cidrs=allowlist.cidrs,
+            allow_loopback=allow_loopback,
         )
         is not None
     )
@@ -1718,6 +1741,312 @@ async def _resolve_public_ips_async(
     return _validate_resolved_ips(hostname, addr_info, allowlist, allow_private=allow_private)
 
 
+# ---------------------------------------------------------------------------
+# Registration-scoped destination approval
+# ---------------------------------------------------------------------------
+# An admin may approve ONE exact downstream destination (scheme/host/port) for
+# one server record. The approval is stored with the record, never in a global
+# allowlist, and the guard consults it only for that exact destination. It is
+# narrower than any CIDR/hostname relaxation: the resolver answers captured at
+# approval time are pinned, any *new* answer fails closed, and metadata,
+# link-local, loopback, unspecified, multicast and reserved addresses stay
+# hard-denied. Static SSRF_ALLOWED_HOSTS/CIDRS remain the fallback for every
+# server without an approval.
+DESTINATION_APPROVAL_FIELD: str = "destination_approval"
+_DESTINATION_APPROVAL_VERSION: int = 1
+_DESTINATION_APPROVAL_MAX_IPS: int = 32
+
+
+def _normalize_approval(
+    value: object,
+) -> dict[str, object] | None:
+    """Return a validated approval mapping, or None if absent/malformed.
+
+    A malformed stored approval is treated as no approval (fail closed): the
+    request falls back to the static allowlist and will be denied for a private
+    target.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        version = int(value.get("version", 0))
+    except (TypeError, ValueError):
+        return None
+    if version != _DESTINATION_APPROVAL_VERSION:
+        return None
+    scheme = value.get("scheme")
+    host = value.get("host")
+    port = value.get("port")
+    approved_by = value.get("approved_by")
+    approved_at = value.get("approved_at")
+    ips = value.get("resolved_ips")
+    if scheme not in ("http", "https") or not isinstance(host, str) or not host:
+        return None
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    if not isinstance(approved_by, str) or not approved_by:
+        return None
+    if not isinstance(approved_at, str) or not approved_at:
+        return None
+    if not isinstance(ips, (list, tuple)) or not ips:
+        return None
+    if len(ips) > _DESTINATION_APPROVAL_MAX_IPS:
+        return None
+    normalized_ips: list[str] = []
+    for raw in ips:
+        if not isinstance(raw, str):
+            return None
+        ip = coerce_ip_literal(raw)
+        if ip is None:
+            return None
+        canonical = str(ip)
+        if canonical not in normalized_ips:
+            normalized_ips.append(canonical)
+    if not normalized_ips:
+        return None
+    return {
+        **dict(value),
+        "version": version,
+        "scheme": scheme,
+        "host": host.lower(),
+        "port": port,
+        "resolved_ips": tuple(normalized_ips),
+    }
+
+
+def approval_matches_url(
+    approval: object,
+    url: str | None,
+) -> bool:
+    """Return True when ``url`` is the exact destination an approval covers."""
+    normalized_approval = _normalize_approval(approval)
+    if normalized_approval is None or not url:
+        return False
+    try:
+        parsed = urlparse(normalize_url_identity(url))
+    except UrlValidationError:
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return (
+        parsed.scheme == normalized_approval["scheme"]
+        and hostname.lower() == normalized_approval["host"]
+        and port == normalized_approval["port"]
+    )
+
+
+def _approval_denial_reason(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> str | None:
+    """Hard/private classification for an approved destination.
+
+    Private and CGNAT are admissible because the exact destination is approved;
+    loopback, metadata, link-local, unspecified, multicast and reserved are not.
+    """
+    return _ip_denial_reason(
+        ip,
+        allow_private=True,
+        allow_loopback=False,
+    )
+
+
+def _validate_approved_ip(
+    hostname: str,
+    ip_str: str,
+    approval: Mapping[str, object],
+) -> str:
+    """Require ``ip_str`` to be one of the approved answers and locally safe."""
+    approved_ips = approval.get("resolved_ips") or ()
+    ip = coerce_ip_literal(ip_str)
+    if ip is None:
+        raise UrlValidationError(hostname, f"resolved to invalid IP {ip_str}")
+    canonical = str(ip)
+    if canonical not in approved_ips:
+        raise UrlValidationError(
+            hostname,
+            f"resolves to {canonical}, outside the approved destination",
+        )
+    reason = _approval_denial_reason(ip)
+    if reason is not None:
+        raise UrlValidationError(hostname, f"approved destination is {reason}")
+    return canonical
+
+
+def _validate_approved_addr_info(
+    hostname: str,
+    addr_info: list[tuple],
+    approval: Mapping[str, object],
+) -> list[str]:
+    """Validate every resolver answer against the approved snapshot."""
+    ips: list[str] = []
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_info:
+        canonical = _validate_approved_ip(hostname, str(sockaddr[0]), approval)
+        if canonical not in ips:
+            ips.append(canonical)
+    if not ips:
+        raise UrlValidationError(hostname, "resolved to no addresses")
+    return ips
+
+
+def _resolve_approved_ips(
+    hostname: str,
+    port: int,
+    approval: Mapping[str, object],
+) -> list[str]:
+    """Synchronously resolve and pin an approved destination."""
+    try:
+        addr_info = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise UrlValidationError(hostname, f"DNS resolution failed: {exc}") from exc
+    return _validate_approved_addr_info(hostname, addr_info, approval)
+
+
+async def _resolve_approved_ips_async(
+    hostname: str,
+    port: int,
+    approval: Mapping[str, object],
+) -> list[str]:
+    """Resolve an approved destination without blocking the event loop."""
+    loop = asyncio.get_running_loop()
+    try:
+        addr_info = await asyncio.wait_for(
+            loop.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP),
+            timeout=_DNS_RESOLUTION_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise UrlValidationError(hostname, "DNS resolution timed out") from exc
+    except socket.gaierror as exc:
+        raise UrlValidationError(hostname, f"DNS resolution failed: {exc}") from exc
+    return _validate_approved_addr_info(hostname, addr_info, approval)
+
+
+def validate_approved_destination(
+    url: str,
+    approval: object,
+    *,
+    resolve: bool = True,
+) -> list[str]:
+    """Validate ``url`` under an exact registration-scoped approval.
+
+    Returns the approved/pinned IPs (empty when ``resolve`` is False). Raises
+    when the URL is not the approved destination or resolves outside it.
+    """
+    normalized_approval = _normalize_approval(approval)
+    if normalized_approval is None:
+        raise UrlValidationError(url, "destination approval is missing or malformed")
+    normalized = normalize_url_identity(url)
+    parsed = urlparse(normalized)
+    if parsed.scheme not in ("http", "https"):
+        raise UrlValidationError(url, f"scheme '{parsed.scheme}' is not allowed")
+    hostname = parsed.hostname
+    if not hostname:
+        raise UrlValidationError(url, "URL has no hostname")
+    hostname_lower = hostname.lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not (
+        parsed.scheme == normalized_approval["scheme"]
+        and hostname_lower == normalized_approval["host"]
+        and port == normalized_approval["port"]
+    ):
+        raise UrlValidationError(url, "URL does not match the approved destination")
+    if hostname_lower in _RESERVED_BUILTIN_PROXY_HOSTS:
+        raise UrlValidationError(url, "hostname is reserved for the built-in airegistry-tools server")
+    if hostname_lower == _openapi_mcp_reserved_host():
+        raise UrlValidationError(url, "hostname is reserved for OpenAPI MCP servers")
+    literal = coerce_ip_literal(hostname)
+    if literal is not None:
+        return [_validate_approved_ip(hostname, str(literal), normalized_approval)]
+    if not resolve:
+        return []
+    return _resolve_approved_ips(hostname, port, normalized_approval)
+
+
+async def create_destination_approval(
+    url: str,
+    *,
+    actor: Mapping[str, object],
+    source: str,
+) -> dict[str, object]:
+    """Build the immutable approval record for one admin-approved destination.
+
+    Resolution happens once here; the captured answers are the only addresses
+    the guard will ever pin for this record. A later DNS answer outside that set
+    fails closed and needs a fresh admin approval.
+    """
+    normalized = normalize_url_identity(url)
+    parsed = urlparse(normalized)
+    if parsed.scheme not in ("http", "https"):
+        raise UrlValidationError(url, f"scheme '{parsed.scheme}' is not allowed")
+    hostname = parsed.hostname
+    if not hostname:
+        raise UrlValidationError(url, "URL has no hostname")
+    hostname_lower = hostname.lower()
+    if hostname_lower in _RESERVED_BUILTIN_PROXY_HOSTS:
+        raise UrlValidationError(url, "hostname is reserved for the built-in airegistry-tools server")
+    if hostname_lower == _openapi_mcp_reserved_host():
+        raise UrlValidationError(url, "hostname is reserved for OpenAPI MCP servers")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    literal = coerce_ip_literal(hostname)
+    if literal is not None:
+        reason = _approval_denial_reason(literal)
+        if reason is not None:
+            raise UrlValidationError(hostname, f"destination is {reason}")
+        resolved_ips = [str(literal)]
+    else:
+        loop = asyncio.get_running_loop()
+        try:
+            addr_info = await asyncio.wait_for(
+                loop.getaddrinfo(hostname_lower, port, proto=socket.IPPROTO_TCP),
+                timeout=_DNS_RESOLUTION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise UrlValidationError(hostname, "DNS resolution timed out") from exc
+        except socket.gaierror as exc:
+            raise UrlValidationError(hostname, f"DNS resolution failed: {exc}") from exc
+        resolved_ips = []
+        for _family, _socktype, _proto, _canonname, sockaddr in addr_info:
+            ip = coerce_ip_literal(str(sockaddr[0]))
+            if ip is None:
+                raise UrlValidationError(hostname, "resolver returned an invalid address")
+            reason = _approval_denial_reason(ip)
+            if reason is not None:
+                raise UrlValidationError(hostname, f"destination is {reason}")
+            canonical = str(ip)
+            if canonical not in resolved_ips:
+                resolved_ips.append(canonical)
+        if not resolved_ips:
+            raise UrlValidationError(hostname, "resolved to no addresses")
+        if len(resolved_ips) > _DESTINATION_APPROVAL_MAX_IPS:
+            raise UrlValidationError(hostname, "resolves to too many addresses")
+    approved_by = str(actor.get("username") or "").strip()
+    if not approved_by:
+        raise UrlValidationError(url, "approval actor is required")
+    return {
+        "version": _DESTINATION_APPROVAL_VERSION,
+        "scheme": parsed.scheme,
+        "host": hostname_lower,
+        "port": port,
+        "resolved_ips": resolved_ips,
+        "registered_target": normalized,
+        "approved_by": approved_by,
+        "approved_by_tenant": str(actor.get("tenant_id") or ""),
+        "approved_by_object": str(actor.get("object_id") or ""),
+        "approved_at": datetime.now(UTC).isoformat(),
+        "source": source,
+    }
+
+
+def approval_pool_key(approval: object) -> str:
+    """Stable short key for a pooled-client cache, or empty for no approval."""
+    normalized = _normalize_approval(approval)
+    if normalized is None:
+        return ""
+    payload = json.dumps(normalized, sort_keys=True, default=str).encode()
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
 def contains_nginx_metacharacters(
     value: str,
 ) -> bool:
@@ -1743,6 +2072,7 @@ def validate_url(
     require_https: bool = False,
     reject_nginx_metacharacters: bool = False,
     resolve: bool = True,
+    approved_destination: object | None = None,
 ) -> list[str]:
     """Validate a URL for scheme, host, and public-IP resolution (fail closed).
 
@@ -1774,6 +2104,12 @@ def validate_url(
     if not url or not isinstance(url, str):
         raise UrlValidationError(str(url), "URL is empty or not a string")
 
+    approval = _normalize_approval(
+        approved_destination if approved_destination is not None else profile.approved_destination
+    )
+    if approval is not None and approved_destination is not None:
+        profile = replace(profile, approved_destination=approval)
+
     if reject_nginx_metacharacters and contains_nginx_metacharacters(url):
         raise UrlValidationError(url, "contains disallowed nginx metacharacters")
 
@@ -1801,6 +2137,10 @@ def validate_url(
 
     hostname_lower = hostname.lower()
     allowlist: _Allowlist = profile.allowlist_factory()  # type: ignore[operator]
+
+    approval = _normalize_approval(profile.approved_destination)
+    if approval is not None and approval_matches_url(approval, normalized):
+        return validate_approved_destination(normalized, approval, resolve=resolve)
 
     # A hostname that is itself a literal IP must still pass the range check
     # (this is always enforced, even when resolve=False, because it needs no
@@ -1851,6 +2191,7 @@ def validate_proxy_pass_url(
     url: str,
     *,
     server_path: str | None = None,
+    approved_destination: object | None = None,
 ) -> None:
     """Validate a server ``proxy_pass_url`` at registration time (fail closed).
 
@@ -1862,12 +2203,15 @@ def validate_proxy_pass_url(
     Raises:
         UrlValidationError: On any validation failure.
     """
-    profile = proxy_profile_for_entity_target("mcp_server", server_path, url)
+    profile = proxy_profile_for_entity_target(
+        "mcp_server", server_path, url, approved_destination=approved_destination
+    )
     validate_url(
         url,
         profile=profile,
         reject_nginx_metacharacters=True,
         resolve=False,
+        approved_destination=approved_destination,
     )
 
 
@@ -1998,6 +2342,42 @@ class _PinnedResolverMixin:
         allowlist: _Allowlist = self._guard_profile.allowlist_factory()  # type: ignore[operator]
         return url, scheme, hostname, port, allowlist
 
+    def _approval_addresses(
+        self,
+        url: httpx.URL,
+        hostname: str,
+        port: int,
+    ) -> list[str] | None:
+        """Return approved pinned addresses, or None if this is not the approval.
+
+        Only the profile's own immutable approval is used, and only for the exact
+        scheme/host/port it names. A malformed approval or an out-of-snapshot
+        resolver answer fails closed; the caller never falls back to the static
+        allowlist for a URL that matched an approval.
+        """
+        approval = _normalize_approval(self._guard_profile.approved_destination)
+        if approval is None or not approval_matches_url(approval, str(url)):
+            return None
+        literal = coerce_ip_literal(hostname)
+        if literal is not None:
+            return [_validate_approved_ip(hostname, str(literal), approval)]
+        return _resolve_approved_ips(hostname, port, approval)
+
+    async def _approval_addresses_async(
+        self,
+        url: httpx.URL,
+        hostname: str,
+        port: int,
+    ) -> list[str] | None:
+        """Async twin of :meth:`_approval_addresses`."""
+        approval = _normalize_approval(self._guard_profile.approved_destination)
+        if approval is None or not approval_matches_url(approval, str(url)):
+            return None
+        literal = coerce_ip_literal(hostname)
+        if literal is not None:
+            return [_validate_approved_ip(hostname, str(literal), approval)]
+        return await _resolve_approved_ips_async(hostname, port, approval)
+
     @staticmethod
     def _rewrite_to_pinned_ip(
         request: httpx.Request,
@@ -2018,6 +2398,9 @@ class _PinnedResolverMixin:
     ) -> httpx.Request:
         """Synchronously validate, resolve, and pin a request."""
         url, _scheme, hostname, port, allowlist = self._request_target(request)
+        approved = self._approval_addresses(url, hostname, port)
+        if approved is not None:
+            return self._rewrite_to_pinned_ip(request, url, hostname, approved[0])
         if coerce_ip_literal(hostname) is not None:
             if _is_blocked_ip(hostname, allowlist, allow_private=self._guard_profile.allow_private):
                 raise UrlValidationError(str(url), f"targets blocked/private IP {hostname}")
@@ -2033,6 +2416,9 @@ class _PinnedResolverMixin:
     ) -> httpx.Request:
         """Asynchronously validate, resolve under deadline, and pin a request."""
         url, _scheme, hostname, port, allowlist = self._request_target(request)
+        approved = await self._approval_addresses_async(url, hostname, port)
+        if approved is not None:
+            return self._rewrite_to_pinned_ip(request, url, hostname, approved[0])
         if coerce_ip_literal(hostname) is not None:
             if _is_blocked_ip(hostname, allowlist, allow_private=self._guard_profile.allow_private):
                 raise UrlValidationError(str(url), f"targets blocked/private IP {hostname}")
@@ -2134,6 +2520,9 @@ class _PinnedResolverMixin:
         exact TOCTOU gap the pin exists to close. One lookup, reused by both
         branches.
         """
+        approved = self._approval_addresses(url, hostname, port)
+        if approved is not None:
+            return approved
         if coerce_ip_literal(hostname) is not None:
             if _is_blocked_ip(hostname, allowlist, allow_private=self._guard_profile.allow_private):
                 raise UrlValidationError(str(url), f"targets blocked/private IP {hostname}")
@@ -2151,6 +2540,9 @@ class _PinnedResolverMixin:
         allowlist: _Allowlist,
     ) -> list[str]:
         """Async twin of :meth:`_validated_addresses`."""
+        approved = await self._approval_addresses_async(url, hostname, port)
+        if approved is not None:
+            return approved
         if coerce_ip_literal(hostname) is not None:
             if _is_blocked_ip(hostname, allowlist, allow_private=self._guard_profile.allow_private):
                 raise UrlValidationError(str(url), f"targets blocked/private IP {hostname}")
@@ -2239,6 +2631,11 @@ class _PinnedResolverMixin:
             # Feature off: the existing path, byte for byte, and no metric.
             return _RoutedRequest(self._pin_request(request), None)
 
+        if _normalize_approval(self._guard_profile.approved_destination) is not None:
+            # Approved destinations are pinned direct: handing a private target
+            # to a forward proxy would surrender the pin and could leak the URL.
+            return _RoutedRequest(self._pin_request(request), None)
+
         candidate = self._forward_proxy_candidate(scheme, hostname, port)
         if candidate is None:
             self._excluded_from_proxy(hostname)
@@ -2256,6 +2653,9 @@ class _PinnedResolverMixin:
         # See the note in _route_request about the deliberate double
         # _request_target call on the direct branches.
         if not _forward_proxy_config().enabled:
+            return _RoutedRequest(await self._pin_request_async(request), None)
+
+        if _normalize_approval(self._guard_profile.approved_destination) is not None:
             return _RoutedRequest(await self._pin_request_async(request), None)
 
         candidate = self._forward_proxy_candidate(scheme, hostname, port)
@@ -2591,7 +2991,7 @@ def guarded_async_client(
 # fallback. Owned by each app's FastAPI lifespan (``aclose_shared_clients`` on
 # shutdown). ``verify`` is part of the key so a ``verify=False`` client can never be
 # reused where verification is expected.
-_shared_guarded_clients: dict[tuple[str, bool | str], httpx.AsyncClient] = {}
+_shared_guarded_clients: dict[tuple[str, bool | str, str], httpx.AsyncClient] = {}
 _shared_plain_client: httpx.AsyncClient | None = None
 
 
@@ -2634,7 +3034,7 @@ def shared_guarded_async_client(
     ``(profile, verify)``. Pass the timeout PER REQUEST. Do NOT pass per-client
     kwargs (``follow_redirects``/``base_url``/``headers``): a caller needing those
     keeps its own instance client (see the federation clients)."""
-    key = (profile.name, verify)
+    key = (profile.name, verify, approval_pool_key(profile.approved_destination))
     client = _shared_guarded_clients.get(key)
     if client is None or client.is_closed:
         client = _disable_cookie_persistence(

@@ -606,7 +606,12 @@ async def validate_and_pin_proxy_target(
         return {}
     from registry.utils.url_guard import proxy_profile_for_entity_target
 
-    profile = proxy_profile_for_entity_target(entity_type, doc.get("path"), target)
+    profile = proxy_profile_for_entity_target(
+        entity_type,
+        doc.get("path"),
+        target,
+        approved_destination=doc.get("destination_approval"),
+    )
     host, ips = await resolve_and_validate_proxy_target(target, profile=profile)
     return {"proxy_resolved_ips": ips, "proxy_target_host": host or ""}
 

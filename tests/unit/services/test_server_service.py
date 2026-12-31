@@ -2368,3 +2368,266 @@ class TestReconcileSecurityBlocks:
         result = await svc.reconcile_security_blocks("/s", self._scan("bad_tool"))
         assert result["bad_tool"]["blocked"] is False
         assert result["bad_tool"]["source"] == "admin"
+
+
+class TestDestinationApproval:
+    """Registration-scoped destination approval is admin-only and immutable."""
+
+    ADMIN = {"username": "lab-admin", "is_admin": True, "tenant_id": "t", "object_id": "o"}
+    CONSUMER = {"username": "consumer", "is_admin": False, "tenant_id": "t", "object_id": "c"}
+    PRIVATE = "http://10.99.0.10:9001/mcp"
+
+    @pytest.mark.asyncio
+    async def test_admin_registration_with_private_approval_persists_exact_destination(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        mock_server_repository.get.return_value = None
+        mock_server_repository.create.return_value = True
+        payload = {
+            **sample_server_dict,
+            "path": "/mock-internal",
+            "proxy_pass_url": self.PRIVATE,
+            "approve_destination": True,
+        }
+        result = await server_service.register_server(payload, approval_actor=self.ADMIN)
+        assert result["success"] is True
+        stored = mock_server_repository.create.call_args.args[0]
+        approval = stored["destination_approval"]
+        assert approval["scheme"] == "http"
+        assert approval["host"] == "10.99.0.10"
+        assert approval["port"] == 9001
+        assert approval["resolved_ips"] == ["10.99.0.10"]
+        assert approval["approved_by"] == "lab-admin"
+        assert approval["source"] == "registration"
+        assert "approve_destination" not in stored
+
+    @pytest.mark.asyncio
+    async def test_consumer_cannot_approve_on_registration(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        mock_server_repository.get.return_value = None
+        payload = {
+            **sample_server_dict,
+            "path": "/mock-internal",
+            "proxy_pass_url": self.PRIVATE,
+            "approve_destination": True,
+        }
+        with pytest.raises(PermissionError):
+            await server_service.register_server(payload, approval_actor=self.CONSUMER)
+        mock_server_repository.create.assert_not_called()
+
+        # Rebuild: the first call deliberately pops approve_destination before
+        # raising, so the same dict no longer carries the request.
+        payload = {
+            **sample_server_dict,
+            "path": "/mock-internal",
+            "proxy_pass_url": self.PRIVATE,
+            "approve_destination": True,
+        }
+        with pytest.raises(PermissionError):
+            await server_service.register_server(payload)
+        mock_server_repository.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_raw_approval_object_is_discarded_and_private_target_blocked(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        from registry.exceptions import UrlValidationError
+
+        mock_server_repository.get.return_value = None
+        payload = {
+            **sample_server_dict,
+            "path": "/mock-internal",
+            "proxy_pass_url": self.PRIVATE,
+            "destination_approval": {
+                "version": 1,
+                "scheme": "http",
+                "host": "10.99.0.10",
+                "port": 9001,
+                "resolved_ips": ["10.99.0.10"],
+                "approved_by": "forged",
+                "approved_at": "2020-01-01T00:00:00Z",
+            },
+        }
+        # No approve_destination flag: the forged object is stripped and the
+        # private literal is blocked by the ordinary guard.
+        with pytest.raises(UrlValidationError):
+            await server_service.register_server(payload, approval_actor=self.ADMIN)
+        mock_server_repository.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_approval_cannot_override_metadata_hard_deny(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        from registry.exceptions import UrlValidationError
+
+        mock_server_repository.get.return_value = None
+        payload = {
+            **sample_server_dict,
+            "path": "/mock-metadata",
+            "proxy_pass_url": "http://169.254.169.254/latest/meta-data/",
+            "approve_destination": True,
+        }
+        with pytest.raises(UrlValidationError):
+            await server_service.register_server(payload, approval_actor=self.ADMIN)
+        mock_server_repository.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unapproved_private_update_blocked(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        from registry.exceptions import UrlValidationError
+
+        mock_server_repository.get.return_value = {
+            **sample_server_dict,
+            "path": "/test-server",
+            "proxy_pass_url": "https://public.example.com/mcp",
+        }
+        with pytest.raises(UrlValidationError):
+            await server_service.update_server(
+                "/test-server",
+                {**sample_server_dict, "proxy_pass_url": self.PRIVATE},
+            )
+        mock_server_repository.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_repoint_requires_fresh_approval_and_admin(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        from registry.exceptions import UrlValidationError
+
+        stored = {
+            **sample_server_dict,
+            "path": "/test-server",
+            "proxy_pass_url": "http://10.99.0.10:9001/mcp",
+            "destination_approval": {
+                "version": 1,
+                "scheme": "http",
+                "host": "10.99.0.10",
+                "port": 9001,
+                "resolved_ips": ["10.99.0.10"],
+                "approved_by": "lab-admin",
+                "approved_at": "2026-01-01T00:00:00Z",
+                "source": "registration",
+            },
+        }
+        mock_server_repository.get.return_value = stored
+        mock_server_repository.update.return_value = True
+
+        # Repoint to a different private host without approval -> blocked.
+        with pytest.raises(UrlValidationError):
+            await server_service.update_server(
+                "/test-server",
+                {"proxy_pass_url": "http://10.99.0.11:9001/mcp"},
+            )
+
+        # A consumer cannot attach a fresh approval.
+        with pytest.raises(PermissionError):
+            await server_service.update_server(
+                "/test-server",
+                {
+                    "proxy_pass_url": "http://10.99.0.11:9001/mcp",
+                    "approve_destination": True,
+                },
+                approval_actor=self.CONSUMER,
+            )
+
+        # An admin can, and the stored approval follows the new destination.
+        ok = await server_service.update_server(
+            "/test-server",
+            {
+                "proxy_pass_url": "http://10.99.0.11:9001/mcp",
+                "approve_destination": True,
+            },
+            approval_actor=self.ADMIN,
+        )
+        assert ok is True
+        written = mock_server_repository.update.call_args.args[1]
+        assert written["destination_approval"]["host"] == "10.99.0.11"
+
+    @pytest.mark.asyncio
+    async def test_repoint_without_approval_clears_stored_approval(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        stored = {
+            **sample_server_dict,
+            "path": "/test-server",
+            "proxy_pass_url": "http://10.99.0.10:9001/mcp",
+            "destination_approval": {
+                "version": 1,
+                "scheme": "http",
+                "host": "10.99.0.10",
+                "port": 9001,
+                "resolved_ips": ["10.99.0.10"],
+                "approved_by": "lab-admin",
+                "approved_at": "2026-01-01T00:00:00Z",
+                "source": "registration",
+            },
+        }
+        mock_server_repository.get.return_value = stored
+        mock_server_repository.update.return_value = True
+        mock_server_repository.get_state.return_value = False
+
+        ok = await server_service.update_server(
+            "/test-server",
+            {"proxy_pass_url": "https://public.example.com/mcp"},
+        )
+        assert ok is True
+        written = mock_server_repository.update.call_args.args[1]
+        assert written["destination_approval"] is None
+        assert mock_server_repository.update.call_args.kwargs.get("updated_fields") is None
+
+    @pytest.mark.asyncio
+    async def test_scoped_repoint_without_approval_persists_cleared_field(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        stored = {
+            **sample_server_dict,
+            "path": "/test-server",
+            "proxy_pass_url": "http://10.99.0.10:9001/mcp",
+            "destination_approval": {
+                "version": 1,
+                "scheme": "http",
+                "host": "10.99.0.10",
+                "port": 9001,
+                "resolved_ips": ["10.99.0.10"],
+                "approved_by": "lab-admin",
+                "approved_at": "2026-01-01T00:00:00Z",
+                "source": "registration",
+            },
+        }
+        mock_server_repository.get.return_value = stored
+        mock_server_repository.update.return_value = True
+        mock_server_repository.get_state.return_value = False
+
+        ok = await server_service.update_server(
+            "/test-server",
+            {"proxy_pass_url": "https://public.example.com/mcp"},
+            updated_fields=["proxy_pass_url"],
+        )
+        assert ok is True
+        fields = mock_server_repository.update.call_args.kwargs.get("updated_fields")
+        assert "destination_approval" in fields
+        written = mock_server_repository.update.call_args.args[1]
+        assert written["destination_approval"] is None
+
+    @pytest.mark.asyncio
+    async def test_static_allowlist_fallback_still_works(
+        self, server_service, mock_server_repository, sample_server_dict
+    ):
+        from registry.utils import url_guard
+
+        mock_server_repository.get.return_value = None
+        mock_server_repository.create.return_value = True
+        allowlist = url_guard._Allowlist(hosts=frozenset({"internal.example"}))
+        with patch.object(url_guard, "_proxy_allowlist", return_value=allowlist):
+            result = await server_service.register_server(
+                {
+                    **sample_server_dict,
+                    "path": "/static-allowed",
+                    "proxy_pass_url": "http://internal.example:9001/mcp",
+                }
+            )
+        assert result["success"] is True
+        stored = mock_server_repository.create.call_args.args[0]
+        assert "destination_approval" not in stored

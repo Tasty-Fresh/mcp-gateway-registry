@@ -279,6 +279,8 @@ _SERVER_RESPONSE_SECRET_FIELDS: frozenset[str] = frozenset(
         CUSTOM_HEADERS_PLAINTEXT_FIELD,
         "client_secret",
         "client_secret_encrypted",
+        # Server-managed authorization state: never exposed to any API consumer.
+        "destination_approval",
     }
 )
 

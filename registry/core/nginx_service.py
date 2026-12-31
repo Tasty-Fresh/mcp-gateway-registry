@@ -2165,11 +2165,17 @@ class NginxConfigService:
                 from registry.services.server_service import _validate_endpoint_fields
 
                 backend_url = route.server.get("proxy_pass_url", "")
-                validate_proxy_pass_url(backend_url, server_path=path)
+                approval = route.server.get("destination_approval")
+                validate_proxy_pass_url(
+                    backend_url,
+                    server_path=path,
+                    approved_destination=approval,
+                )
                 _validate_endpoint_fields(
                     route.server,
                     server_path=path,
                     registered_target_url=backend_url,
+                    approved_destination=approval,
                 )
             return selected_upstream(route.server, virtual)
         except (UrlValidationError, ValueError):
